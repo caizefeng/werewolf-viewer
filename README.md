@@ -371,4 +371,25 @@ Card-viewing thresholds (`CARD_*`: tour length, pan and motion shares, re-deal w
 
 ## License
 
-[MIT](LICENSE)
+Copyright (C) 2026 Zefeng Cai
+
+Werewolf Viewer is free software: you can redistribute it and/or modify it under the terms of the [GNU Affero General Public License, version 3](LICENSE), as published by the Free Software Foundation. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more details.
+
+In short: anyone may use, study, change and share it, but whoever shares a changed version, as a download or as a service that people use over a network, must make its complete source available under the same license. For other terms, for example to build it into a closed-source product, ask the author on [GitHub](https://github.com/caizefeng).
+
+### Additional permission
+
+A few libraries the project can run with are not under licenses the AGPL can be combined with (listed under Third-party software below). This permission lets anyone distribute the project together with them, for example in an installer or a container image:
+
+> **Additional permission under GNU AGPL version 3 section 7**
+>
+> If you modify this Program, or any covered work, by linking or combining it with aistudio-sdk; the Intel Math Kernel Library, the Intel OpenMP runtime or Intel Integrated Performance Primitives, as included in the PaddlePaddle and OpenCV packages; the Microsoft Visual C++ runtime; or NVIDIA CUDA or cuDNN (or a modified version of any of these libraries), containing parts covered by the terms of their licenses, the licensors of this Program grant you additional permission to convey the resulting work.
+
+### Third-party software
+
+This repository contains only the project's own code, docs and images. What it runs on is installed separately (pip, pnpm, Homebrew or winget) and keeps its own license; if you bundle any of it with the project (an installer, a container image), those licenses apply to the bundle too. All of it is open source, and everything the project loads into its own processes is under a license the AGPL can be combined with (MIT, BSD, Apache 2.0, ISC, PSF, MPL 2.0, LGPL, GPL 2.0 or later), except the libraries named in the additional permission:
+
+- `aistudio-sdk`, which PaddleX requires and imports: Baidu publishes it without a license ("All Rights Reserved" in its files).
+- On Windows: Intel's MKL and OpenMP runtimes in the PaddlePaddle wheel and Intel IPP in the OpenCV wheels (free to redistribute, closed source), Microsoft's Visual C++ runtime, and NVIDIA's CUDA and cuDNN if you use a GPU.
+
+The OCR models are Apache 2.0, the page's fonts (Cinzel, Manrope, Uncial Antiqua) are under the SIL Open Font License, and the background image was generated with Google Gemini.

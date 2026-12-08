@@ -11,6 +11,7 @@ Web-based werewolf (狼人杀) tournament video viewer that auto-detects night p
 ```
 werewolf_viewer/
 ├── CLAUDE.md              # This file — keep up to date with changes
+├── LICENSE                # GNU AGPL v3 (AGPL-3.0-only), the FSF's text unmodified; notice + section 7 permission in README (see "License")
 ├── .gitattributes         # eol for the scripts (LF .sh, CRLF .cmd/.ps1), whatever core.autocrlf says
 ├── scripts/               # Server instances (see "Server instances" below)
 │   ├── start.sh           # start.sh [prod|dev]: start an instance in the background
@@ -279,6 +280,64 @@ needs an elevated terminal.
   both instances, deploy. Node 22 from a zip without fnm; Node 26 without corepack (clear error), with pnpm (works)
 - Not tested: Windows 10, Python 3.12 / 3.13 on Windows, Windows on ARM, a real phone against a Windows server (the LAN
   path was checked from the Mac with curl)
+
+## License (since 2026-12-08)
+User requests, 2026-12-08: "Choose a LICENSE that prevent commercial use and make sure all used code also open-source",
+then "find one that prevent commercial use 'except for author acceptance'" (PolyForm Noncommercial 1.0.0 was committed for
+that but replaced before it was pushed: it was never published), then "Now I don't want non-commericial license anymore
+just want a stricter open-source license" and "Yes then use AGPL-3.0 and push".
+- **GNU AGPL v3, version 3 only** (SPDX `AGPL-3.0-only` in web/package.json; "AGPL-3.0" as the user wrote it is SPDX's
+  deprecated id for that). Strong copyleft plus section 13: a changed version shared as a download or run as a network
+  service must offer its users the complete source. The plain GPL v3, the alternative offered, lacks the network clause,
+  the main gap for a web app. "Only", not "or later": a future AGPL applies only if the author chooses it. The author, as
+  the only copyright holder, can still grant other terms (the README invites requests); outside contributions would need
+  the contributor's agreement (a CLA) for that
+- **Where the text lives**: `LICENSE` is the FSF's file unmodified (gnu.org/licenses/agpl-3.0.txt, sha256 0d96a4ff...;
+  identical, whitespace aside, to choosealicense.com's copy that GitHub's license detection compares against). Add nothing
+  to it: that matcher (licensee) needs 98% similarity, so a preamble or an appended notice can make GitHub show "Other".
+  The copyright notice, the grant and the additional permission are in the README's License section
+- **Version 3 is what the dependencies require**: Paddle, PaddleOCR, PaddleX, OpenCV and most others are Apache-2.0,
+  compatible with GPL / AGPL v3 but not v2. The other copyleft parts fit: python-bidi 0.6.7 is LGPL-3.0, certifi and tqdm
+  MPL-2.0 without the "Incompatible With Secondary Licenses" notice, mutagen GPL-2.0-or-later (yt-dlp's process only),
+  x264 / x265 in OpenCV's macOS FFmpeg GPL-2.0-or-later
+- **Additional permission** (section 7; the GPL FAQ's template, #GPLIncompatibleLibs, without its braced sentence about
+  source, since these libraries' source isn't available): conveying the project combined with aistudio-sdk, Intel MKL /
+  OpenMP / IPP as in the PaddlePaddle and OpenCV packages, the Microsoft Visual C++ runtime, or NVIDIA CUDA / cuDNN. It
+  matters only to someone shipping a bundle (an installer, a container image). A new dependency that isn't under an
+  AGPL-compatible license must be added to it, which only the copyright holder can do
+- **Before**: MIT, from 2026-03-11 (300ab99) through 7c30962. Those versions stay MIT for anyone who has them; the change
+  covers what comes after. Every commit is the user's (Claude as co-author), so nobody else had to agree
+- **What the project uses** (audited 2026-12-08). Nothing third-party is in the repository (`git grep` for copyright /
+  "adapted from" / license headers finds only LICENSE and a .gitignore comment), so the question is only which licenses
+  the project gets combined with at run time:
+  - Python: the closure of processing/requirements.txt + tests/requirements.txt is 79 packages (markers evaluated, extras
+    followed): MIT, BSD, Apache-2.0, ISC, PSF, MIT-CMU, Unlicense, public domain, plus certifi and tqdm (MPL-2.0),
+    python-bidi (LGPL-3.0) and mutagen (GPL-2.0+, from yt-dlp[default]). A real OCR run loads 62 of them into the analysis
+    process, python-bidi, certifi and tqdm among them; mutagen and yt-dlp only ever run in yt-dlp's own process. All of
+    them combine with AGPL v3. **aistudio-sdk** 0.3.8 (Baidu; PaddleX imports it at
+    startup, paddlex/inference/utils/official_models.py, for its AI Studio model source) has no license anywhere: no file,
+    nothing on PyPI, no public repository, "Copyright (c) 2023 Baidu.com, Inc. All Rights Reserved" in its files. The one
+    dependency that isn't open source on paper; left as it is (keeping it out would mean a stub module before paddleocr
+    loads, and pip installs it anyway)
+  - Inside the wheels: the Mac's PaddlePaddle bundles BLAS/LAPACK and the GCC runtime (libgfortran, libquadmath), and
+    OpenCV's macOS FFmpeg links x264 and x265 (GPL). Windows (the win_amd64 wheels, downloaded and listed): PaddlePaddle
+    3.2.2 bundles mklml.dll and libiomp5md.dll (Intel MKL and OpenMP: closed source, free to redistribute) and mkldnn.dll
+    (oneDNN, Apache-2.0); OpenCV's x86/x86_64 wheels link Intel IPP ICV statically (their LICENSE-3RD-PARTY says so) and ship
+    FFmpeg as opencv_videoio_ffmpeg*.dll (LGPL)
+  - Web: vite and its 10 packages, MIT / ISC / BSD-3-Clause (`pnpm licenses list --dev`). Fonts Cinzel, Manrope, Uncial
+    Antiqua: OFL, loaded from Google Fonts by the browser
+  - Separate programs: ffmpeg (Homebrew's build GPL-3.0-or-later, Gyan's Windows builds GPL too), deno (MIT), Node (MIT),
+    Python (PSF), pyenv (MIT), fnm (GPL-3.0), git (GPL-2.0). Windows also needs Microsoft's Visual C++ runtime (closed), and
+    the optional CUDA path NVIDIA's CUDA and cuDNN (closed)
+  - Models: PP-OCRv6 medium det / rec, Apache-2.0 (their README and Hugging Face card)
+  - Images: background.png was generated with Google Gemini (Google-signed C2PA Content Credentials, Gemini's sparkle mark
+    bottom right); nothing in the favicons says where they came from; docs/screenshots show the synthetic demo
+- Before adding a dependency, check its license: `pnpm licenses list --dev` in web/; for Python each distribution's
+  License-Expression, License and classifiers (importlib.metadata). It must combine with AGPL v3 (MIT, BSD, Apache-2.0,
+  ISC, PSF, MPL-2.0, LGPL, GPL-2.0-or-later or v3; not GPL-2.0-only, EPL-1.0, CDDL) or go into the additional permission.
+  Code copied into the repository: MIT, BSD or Apache-2.0 with their notices kept; GPL / AGPL / LGPL code by others would
+  combine too, but it would stop the author from granting other terms for the whole. Whoever bundles the dependencies with
+  the project (an installer, a container image) takes on their licenses too
 
 ## Algorithm Notes
 

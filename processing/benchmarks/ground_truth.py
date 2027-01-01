@@ -1,6 +1,6 @@
-"""What the analysis should find: ground truth of 74 broadcasts, read off their
-frames by eye to a quarter second (times without a fraction: to one second), 22
-of S24's 35 games before the present detector had seen them (CLAUDE.md, "Ground
+"""What the analysis should find: ground truth of 75 broadcasts, read off their
+frames by eye to a quarter second (times without a fraction: to one second), 23
+of S24's 36 games before the present detector had seen them (CLAUDE.md, "Ground
 Truth").
 
 cards   the card viewing (看牌), the seat tour or the split screen; two after a re-deal
@@ -276,6 +276,11 @@ GAMES = {
     "ZKc73qCOSrE": dict(game="S24E11 G3", cards="7:37.25-9:23.75",
         nights="9:23.75-13:45 1:06:12.75-1:09:35.75 1:26:10.25-1:29:08.75 1:39:33.75-1:41:09",
         roles="女巫 平民 机械双刀 平民 狼人 猎人 狼人 通灵师 守卫 狼人 平民 平民"),
+    # the first game with the new year's set and sidebar. The sidebar is gone from 56:51 on, but it stays day until
+    # 1:01:38: the eye masks go on and off again, then a player speaks
+    "ZwkA-iuSORo": dict(game="S24E12 G1", cards="6:35-7:34.25",
+        nights="7:34.25-11:39.5 1:01:38.25-1:04:25.25 1:04:55.5-1:07:22.5 1:07:54-1:09:29.5",
+        roles="狼人 混血儿 白神 狼人 平民 预言家 女巫 狼人 狼人 平民 猎人 平民"),
 }
 
 

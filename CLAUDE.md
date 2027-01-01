@@ -37,7 +37,7 @@ werewolf_viewer/
 │   │   ├── PP-OCRv6_medium_rec/  # Text recognition model (in use, ~73MB)
 │   │   └── PP-OCRv5_server_*/    # Previous models, only benchmark_ocr.py uses them (~165MB)
 │   ├── benchmarks/        # Ground truth and benchmarks (tracked; the dir is in .gitignore, so new files need git add -f)
-│   │   ├── ground_truth.py    # Card viewings, nights, early boards and roles of 74 broadcasts, read off their frames
+│   │   ├── ground_truth.py    # Card viewings, nights, early boards and roles of 75 broadcasts, read off their frames
 │   │   ├── benchmark.py       # The analysis against that ground truth (--roles, --sequential)
 │   │   ├── benchmark_full.py  # Night + name + full pipeline profiling
 │   │   ├── benchmark_hardware.py  # Full-analysis time + peak memory on this machine (README "Processing time")
@@ -193,6 +193,8 @@ The user watches games on the server while development goes on, so there are two
 - Both bind 0.0.0.0. The e2e tests start their own throwaway servers on free ports.
 - New analysis code reaches production videos only by re-running it over `videos/` (↻ in prod
   after a deploy, or a CLI script); videos with `original_*` fields carry the user's corrections.
+  The S23E38/E39 games there keep what 7c30962 found (user, 2027-01-01, asked about re-analysing them: "i will only watch
+  S24 games from now on so no need for reanalyzing").
 - On Windows the same instances come from `scripts\start.cmd` etc.; `.prod`'s shared directories are
   junctions instead of symlinks, and stopping a server also ends its running jobs.
 
@@ -375,6 +377,10 @@ truth yourself by checking the video carefully." S24 had aired E01-E11 by then, 
 - **Three more unseen tests at the end**: S23E28 G1 and S23E29 G1/G2, of which only the first night had been marked, were
   downloaded again and read by eye before the detector ran. Card viewings, nights and roles were right at the first run but
   for one end: S23E28 G1's last night was 5 s too long (the red dress below; fixed)
+- **The first game after the deploy**, S24E12 G1 of 2027-01-01, came with a new set (沙海梵踪) and a new sidebar (red,
+  teal and brown ribbons, vote badges beside them). Searched, downloaded and analysed through the page, on a server
+  with prod's environment, and read by eye before looking at the result: card viewing and nights within 0.5 s, 12 roles and
+  sides right, no note outside the masks in 433 looks. Nothing had to be changed for it
 - **Another studio** (the junior tournament 京城小师赛, 261221 G2: purple set and sidebar, yellow notes, no red light, no
   studio pictures, no card viewing on screen): all 12 roles and sides right, three of them new to ROLE_NAMES (撒加, a wolf
   by its ribbon, 史昂, 童虎; added since), masks in place, no false night. But no night is found there at all, so the
@@ -505,7 +511,7 @@ G2, S23E24 G2/G3, S24E08 G2, S24E09 G3.
   - Accept (`is_tour`): 25-80 s with pans >= 30 % and moving >= 30 %; a slower one (S21) at 15 % / 20 % when the red light
     follows within 30 s. Never in daytime: a false tour on day 1 would erase night 1, since red light before it is ignored.
     A later tour counts only as a re-deal, within 15 min and before the first day. At most 6 fine scans
-- All 79 card viewings of the ground truth are found, none falsely, their ends within 0.5 s
+- All 80 card viewings of the ground truth are found, none falsely, their ends within 0.5 s
 
 ### Roles and Masks (analyze_names.py)
 Rewritten 2026-12-31 for S24 (above). Reads each seat's role from the sidebar, decides its side, and places the masks.
@@ -929,7 +935,7 @@ bottom edge differs by < 24 levels).
 - Request bodies are capped at 1 MB (413); the server is LAN-exposed and bodies are buffered in memory
 
 ## Ground Truth (processing/benchmarks/ground_truth.py)
-What the analysis should find in 74 broadcasts, read off their frames by eye: 9 of S21, 9 of S22, 21 of S23 and the first 35 of S24.
+What the analysis should find in 75 broadcasts, read off their frames by eye: 9 of S21, 9 of S22, 21 of S23 and the first 36 of S24.
 Card viewings, nights, early role boards, and for the open ones the role label of all 12 seats. The file's docstring explains
 the fields; a comment above a game says what is special about it (re-deals, unlit nights, purple days, covered nights).
 Times with a fraction are exact to 0.25 s, the others to 1 s. The S21-S23 games' nights were read again on 2026-12-31, on
@@ -941,9 +947,9 @@ it is 1.75 s late.
 - **`benchmark.py [ID ...] [--roles] [--sequential]`** runs the detector on the games it finds in videos/ and videos-dev/ and
   allows 3 s of difference at each boundary (`also` and `late` where a game has more than one right answer). It prints how
   many boundaries are within 0.5 s and 1 s too, so that a drift inside those 3 s shows
-- **Results 2026-12-31** (the finished code; 33 games on their real files, the 27 S24 ones deleted earlier fetched once more
-  for it, and 41 on their cached scans, all of those on the real files earlier that day): all 74 games right, with the roles
-  and sides of the 67 that have them. Of 446 night boundaries 95.7 % lie within 0.5 s and 97.3 % within 1 s of the mark.
+- **Results 2026-12-31** (the finished code, before S24E12 was up; 33 games on their real files, the 27 S24 ones deleted
+  earlier fetched once more for it, and 41 on their cached scans, all of those on the real files earlier that day): all 74
+  games right, with the roles and sides of the 67 that have them. Of 446 night boundaries 95.7 % lie within 0.5 s and 97.3 % within 1 s of the mark.
   Five are more than 3 s off, where `also` / `late` allow it: three nights without red light, which end at the next sign of
   a day (S22E48 G2's first +36 s, S24E08 G1's third +14 s, S23E28 G3's fifth, only heard, +6 s), and two whose light goes
   off and on again near one end (S21E02 G2's last, S24E03 G2's second)

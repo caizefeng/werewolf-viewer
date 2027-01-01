@@ -1,36 +1,50 @@
 #!/usr/bin/env python3
-"""Detect night phases in werewolf video using bottom-corner ambient light color.
+"""Detect the card viewing and the night phases of a werewolf broadcast.
 
-During night phases, the ambient light turns red (LED strips on the table).
-This is most clearly visible in the bottom-left and bottom-right corners of
-the frame, where the R/G color ratio jumps from ~1.0 (day) to ~4.0 (night).
+At night the studio's light turns red. That shows best on the floor in the
+bottom corners of the table shot, where red then outweighs green and blue by
+2.4 to 4 times (by day 0.8 to 1.6). Half of a night is shown from other cameras
+though (the wolves' discussion, masked close-ups), so the light alone gives
+only pieces of it. What joins or separates the pieces:
+
+- the player sidebar: up all day, never at night;
+- the studio screen, which reads "天黑请闭眼" at every nightfall and
+  "天亮请睁眼" at every dawn (since S23E26);
+- how the light changes: over the table shot it is a nightfall or a dawn, with
+  a camera cut it only means that the camera left or came back;
+- the sound: at night the commentators talk, by day the players (sound.py).
 
 Algorithm:
-1. Scan every 2 seconds: compute max R/G ratio from both bottom corners,
-   and frame-to-frame pixel difference
-2. Find "red clusters" — consecutive seconds with R/G >= 2.5
-3. Merge nearby clusters into night phases, using frame diffs to distinguish
-   real day/night transitions (small diff = same scene, lighting change) from
-   camera cuts (large diff = different scene, close-up ↔ table view)
-4. Filter by minimum duration, add safety buffer
+1. Scan every 2 seconds: the corners' redness, camera motion, and two small
+   pictures (the whole frame, the role columns)
+2. Find the card viewing (analyze_cards); no night comes before it
+3. Join the bursts of red light that belong to one night
+4. Add nights the studio left unlit, from the studio screen
+5. Pin the boundaries to the change of the light, add safety buffers
+6. Add nights that are only heard
 """
 
 import argparse
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
+from typing import NamedTuple
 
 import cv2
 import numpy as np
 
 import platform_compat  # noqa: F401  (UTF-8 output on Windows)
+from broadcast import PhaseScreens, camera_cuts, early_boards, first_board, off_game, role_strip, sidebar_presence
+from sound import commentary, features, listen
 
 
-RED_THRESH = 2.5   # R/G ratio indicating red ambient light (night, table view)
+RED_THRESH = 2.0   # corner redness at night (see _frame_redness)
+KEEP_THRESH = 1.7  # ... which a burst of it may sink to (dim close-ups; a day reaches 1.78 in 0.3% of its samples)
+OFF_THRESH = 1.5   # below this the light is off
 ENTRY_BUFFER = 2.0  # seconds the overlay starts before the light turns red
 EXIT_BUFFER = 1.0   # seconds the overlay lasts after the light stops being red
 REFINE_STEP = 0.25  # seconds; fine-scan resolution for boundary refinement
-CUT_THRESH = 40    # frame diff above this = camera cut (not a lighting change)
-MIN_PHASE_DURATION = 35  # minimum raw phase duration in seconds (filters false positives)
+MIN_PHASE_DURATION = 15  # s; the shortest nights end a game: 22 s (S23E28 G1), then 39-47 s
 
 SCAN_INTERVAL = 2  # seconds between sampled frames
 # Each sample also reads the frame MOTION_DT later and records how much a
@@ -38,12 +52,22 @@ SCAN_INTERVAL = 2  # seconds between sampled frames
 # quarter second. The card-viewing tour (analyze_cards) is the one stretch
 # before the first night where the picture keeps moving like that.
 MOTION_DT = 0.25
+# Decoding takes most of the scan's time. OpenCV hands these options on to
+# FFmpeg, which then leaves out the frames no other frame refers to: every
+# second one in YouTube's H.264, 40% of the work. A sample is up to 3 frames
+# (50 ms) late then. OpenCV doesn't count what is left out, so the scan goes by
+# time stamps, and anything that needs an exact frame opens its own capture.
+SCAN_OPTIONS = ("OPENCV_FFMPEG_CAPTURE_OPTIONS", "avdiscard;nonref")
+SEEK_LEADS = (10, 60)  # seconds; seeking counts frames too and ends up to a few seconds late
 
 
-def _compute_rg_ratio(roi):
-    """Compute R/G color ratio for a region of interest."""
-    mean = roi.mean(axis=(0, 1))
-    return mean[2] / (mean[1] + 1)
+class Scan(NamedTuple):
+    """scan_video()'s parallel arrays, one entry per sample."""
+    t: np.ndarray       # sample time (s)
+    red: np.ndarray     # corner redness (_frame_redness)
+    motion: np.ndarray  # thumbnail change over the MOTION_DT after the sample
+    thumbs: np.ndarray  # 32x18 BGR thumbnails (uint8)
+    strips: np.ndarray  # the role columns (uint8, broadcast.role_strip)
 
 
 def _thumb_colour(frame):
@@ -60,103 +84,68 @@ def _thumb(frame):
     return _grey(_thumb_colour(frame))
 
 
-def _read_motion(cap, pos, sec, fps, frame):
-    """Read the frame MOTION_DT after `frame` (at frame index pos-1) and
-    return (motion, colour thumb of `frame`, new pos); motion is 0.0 at the
-    end of the video."""
-    target = int(round((sec + MOTION_DT) * fps))
-    thumb = _thumb_colour(frame)
-    while pos < target and cap.grab():
-        pos += 1
-    ret, later = cap.read()
-    if not ret:
-        return 0.0, thumb, pos
-    return float(np.abs(_thumb(later) - _grey(thumb)).mean()), thumb, pos + 1
+def _capture_from(video_path, start):
+    """A capture of the video standing at or shortly before `start` (s)."""
+    cap = cv2.VideoCapture(video_path)
+    for lead in (*SEEK_LEADS, start):
+        cap.set(cv2.CAP_PROP_POS_MSEC, max(0, start - lead) * 1000)
+        if cap.grab() and cap.get(cv2.CAP_PROP_POS_MSEC) <= start * 1000:
+            break
+    return cap
+
+
+def _frame_at(cap, t):
+    """The frame at t (s), or the first one after it that the decoder gives;
+    None after the end. Only moves forward."""
+    while cap.get(cv2.CAP_PROP_POS_MSEC) < t * 1000 - 1:
+        if not cap.grab():
+            return None
+    ok, frame = cap.retrieve()
+    return frame if ok else None
 
 
 def _frame_redness(frame):
-    """Max R/G ratio over the bottom-left and bottom-right corner ROIs."""
+    """How far red outweighs the stronger of green and blue in the bottom
+    corners' mean colour, the larger of the two corners.
+
+    One corner is enough: S24 covers the right one with a picture of the
+    judge for much of the night. Against the stronger of green AND blue
+    because of the studio's purple day light, which is as strong in red over
+    green as some close-ups of a night (R/G, used until 2026-12: 1.6 against
+    1.5-2.1). R/G also left S24's red floor at 2.45-2.55, right at the
+    threshold it needed (2.5), so whole nights fell apart (S24E06 G3).
+    """
     h, w = frame.shape[:2]
-    bl = frame[int(h * 0.88):int(h * 0.93), int(w * 0.02):int(w * 0.12)]
-    br = frame[int(h * 0.88):int(h * 0.93), int(w * 0.88):int(w * 0.98)]
-    return max(_compute_rg_ratio(bl), _compute_rg_ratio(br))
+    best = 0.0
+    for x0, x1 in ((0.02, 0.12), (0.88, 0.98)):
+        b, g, r = frame[int(h * 0.88):int(h * 0.93), int(w * x0):int(w * x1)].mean(axis=(0, 1))
+        best = max(best, r / (max(g, b) + 1))
+    return best
 
 
 def _scan_segment(args):
-    """Worker function for parallel video scanning.
-
-    Processes a contiguous segment of the video, computing R/G ratios from
-    bottom corners and frame-to-frame diffs. Each worker opens its own
-    VideoCapture and seeks to its segment start.
-
-    For correct boundary diffs, workers with need_prev=True read one extra
-    frame before their segment to use as prev_frame for the first diff.
-
-    A frame-index cursor (pos) keeps every sample at round(sec * fps), so
-    sampling stays frame-accurate for fractional frame rates (e.g. 29.97):
-    a fixed skip count would drift ~56s/hour at 29.97 fps.
-    """
-    video_path, start_sec, end_sec, scan_interval, need_prev = args
-
-    cap = cv2.VideoCapture(video_path)
-    fps = cap.get(cv2.CAP_PROP_FPS)
-
-    prev_frame = None
-
-    # pos = frame index that the next read() will return
-    if need_prev and start_sec >= scan_interval:
-        # Seek to one interval before segment start, read as prev_frame
-        pos = int(round((start_sec - scan_interval) * fps))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, pos)
-        ret, prev_frame = cap.read()
-        pos += 1
-        if not ret:
-            prev_frame = None
-    elif start_sec > 0:
-        # Seek to segment start (no prev frame needed)
-        pos = int(round(start_sec * fps))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, pos)
-    else:
-        pos = 0
-
-    timestamps = []
-    ratios = []
-    diffs = []
-    motions = []
-    thumbs = []
-
+    """Scan one contiguous segment of the video (its own VideoCapture): a list
+    per Scan field."""
+    video_path, start_sec, end_sec, scan_interval = args
+    cap = _capture_from(video_path, start_sec)
+    out = Scan([], [], [], [], [])
     for sec in range(start_sec, end_sec, scan_interval):
-        # Advance to the exact frame for this timestamp
-        target = int(round(sec * fps))
-        while pos < target and cap.grab():
-            pos += 1
-        ret, frame = cap.read()
-        if not ret:
+        frame = _frame_at(cap, sec)
+        if frame is None:
             break
-        pos += 1
-        timestamps.append(sec)
-        ratios.append(_frame_redness(frame))
-
-        if prev_frame is not None:
-            diffs.append(cv2.absdiff(frame, prev_frame).mean())
-        else:
-            diffs.append(0.0)
-        prev_frame = frame
-        motion, thumb, pos = _read_motion(cap, pos, sec, fps, frame)
-        motions.append(motion)
-        thumbs.append(thumb)
-
+        thumb = _thumb_colour(frame)
+        out.t.append(sec)
+        out.red.append(_frame_redness(frame))
+        out.strips.append(role_strip(frame))
+        out.thumbs.append(thumb)
+        later = _frame_at(cap, sec + MOTION_DT)
+        out.motion.append(0.0 if later is None else float(np.abs(_thumb(later) - _grey(thumb)).mean()))
     cap.release()
-    return timestamps, ratios, diffs, motions, thumbs
+    return out
 
 
-def scan_corner_redness(video_path, num_workers=0):
-    """Scan at SCAN_INTERVAL: compute max R/G ratio and frame-to-frame diff.
-
-    Returns (timestamps, ratios, diffs, motions, thumbs) — parallel arrays of
-    sampled points. diffs[i] = mean absolute pixel difference between frame i
-    and frame i-1; motions[i] = thumbnail change over the MOTION_DT after
-    frame i; thumbs[i] = its 32x18 colour thumbnail (uint8).
+def scan_video(video_path, num_workers=0):
+    """Sample the whole video every SCAN_INTERVAL seconds: a Scan.
 
     num_workers: 0=auto (3 threads), 1=sequential, N=use N threads.
     Threading is used because cv2 releases the GIL during video decode.
@@ -169,386 +158,284 @@ def scan_corner_redness(video_path, num_workers=0):
     if num_workers == 0:
         num_workers = 3  # optimal: diminishing returns beyond 3 threads
 
-    if num_workers == 1:
-        return _scan_sequential(video_path, fps, duration)
-
     # Split video into segments aligned to SCAN_INTERVAL
     total_samples = len(range(0, duration, SCAN_INTERVAL))
-    samples_per_worker = (total_samples + num_workers - 1) // num_workers
+    samples_per_worker = max(1, (total_samples + num_workers - 1) // num_workers)
+    segments = [(video_path, first * SCAN_INTERVAL, min(first + samples_per_worker, total_samples) * SCAN_INTERVAL,
+                 SCAN_INTERVAL) for first in range(0, total_samples, samples_per_worker)]
 
-    segments = []
-    for i in range(num_workers):
-        start_sample = i * samples_per_worker
-        end_sample = min((i + 1) * samples_per_worker, total_samples)
-        if start_sample >= total_samples:
-            break
-        start_sec = start_sample * SCAN_INTERVAL
-        end_sec = end_sample * SCAN_INTERVAL
-        segments.append((video_path, start_sec, end_sec, SCAN_INTERVAL, i > 0))
+    # Only now, after a first capture has made OpenCV load FFmpeg: on Windows
+    # FFmpeg may keep the environment it was loaded in
+    name, options = SCAN_OPTIONS
+    before = os.environ.get(name)
+    os.environ[name] = options
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, len(segments))) as pool:
+            parts = list(pool.map(_scan_segment, segments))
+    finally:
+        os.environ.pop(name) if before is None else os.environ.update({name: before})
+    t, red, motion, thumbs, strips = ([v for p in parts for v in p[k]] for k in range(5))
 
-    with ThreadPoolExecutor(max_workers=len(segments)) as pool:
-        results = list(pool.map(_scan_segment, segments))
-
-    # Concatenate results from all workers
-    all_timestamps = []
-    all_ratios = []
-    all_diffs = []
-    all_motions = []
-    all_thumbs = []
-    for ts, rs, ds, ms, th in results:
-        all_timestamps.extend(ts)
-        all_ratios.extend(rs)
-        all_diffs.extend(ds)
-        all_motions.extend(ms)
-        all_thumbs.extend(th)
-
-    print(f"  Sampled {len(all_timestamps)} frames ({duration}s video, "
+    print(f"  Sampled {len(t)} frames ({duration}s video, "
           f"{SCAN_INTERVAL}s interval, {len(segments)} workers)")
-    return (np.array(all_timestamps), np.array(all_ratios), np.array(all_diffs),
-            np.array(all_motions), np.array(all_thumbs, dtype=np.uint8).reshape(-1, 18, 32, 3))
+    return Scan(np.array(t, dtype=float), np.array(red), np.array(motion),
+                np.array(thumbs, dtype=np.uint8).reshape(-1, 18, 32, 3),
+                np.array(strips, dtype=np.uint8).reshape(len(strips), *(strips[0].shape if strips else (0, 0, 3))))
 
 
-def _scan_sequential(video_path, fps, duration):
-    """Original sequential scanning (used when num_workers=1)."""
-    cap = cv2.VideoCapture(video_path)
-    timestamps = []
-    ratios = []
-    diffs = []
-    motions = []
-    thumbs = []
-    prev_frame = None
-    pos = 0  # frame index of the next read; frame-accurate for fractional fps
-
-    for sec in range(0, duration, SCAN_INTERVAL):
-        target = int(round(sec * fps))
-        while pos < target and cap.grab():
-            pos += 1
-        ret, frame = cap.read()
-        if not ret:
-            break
-        pos += 1
-        timestamps.append(sec)
-        ratios.append(_frame_redness(frame))
-
-        if prev_frame is not None:
-            diffs.append(cv2.absdiff(frame, prev_frame).mean())
-        else:
-            diffs.append(0.0)
-        prev_frame = frame
-        motion, thumb, pos = _read_motion(cap, pos, sec, fps, frame)
-        motions.append(motion)
-        thumbs.append(thumb)
-
-    cap.release()
-    print(f"  Sampled {len(timestamps)} frames ({duration}s video, {SCAN_INTERVAL}s interval)")
-    return (np.array(timestamps), np.array(ratios), np.array(diffs), np.array(motions),
-            np.array(thumbs, dtype=np.uint8).reshape(-1, 18, 32, 3))
-
-
-def find_red_clusters(timestamps, ratios, threshold=RED_THRESH, max_internal_gap=5):
-    """Find clusters of consecutive red samples (allowing brief gaps).
-
-    max_internal_gap is in real seconds (not sample indices).
-    Returns list of (start_sec, end_sec) tuples.
-    """
-    red_mask = ratios >= threshold
-    red_times = timestamps[red_mask]
-    if len(red_times) == 0:
-        return []
-
+def find_red_clusters(t, red):
+    """Stretches of red light as [(first, last) sample times]: samples of at
+    least RED_THRESH and the KEEP_THRESH ones next to them."""
+    lit = red >= RED_THRESH
+    dim = red >= KEEP_THRESH
+    for order in (range(1, len(red)), range(len(red) - 2, -1, -1)):
+        step = -1 if order.step == 1 else 1
+        for i in order:
+            lit[i] |= dim[i] and lit[i + step]
     clusters = []
-    cs = ce = int(red_times[0])
-    for t in red_times[1:]:
-        t = int(t)
-        if t - ce <= max_internal_gap + SCAN_INTERVAL:
-            ce = t
+    for x in t[lit]:
+        if clusters and x - clusters[-1][1] < 1.5 * SCAN_INTERVAL:
+            clusters[-1][1] = float(x)
         else:
-            clusters.append((cs, ce))
-            cs = ce = t
-    clusters.append((cs, ce))
-    return clusters
+            clusters.append([float(x), float(x)])
+    return [tuple(c) for c in clusters]
 
 
-CUT_WINDOW = 3  # samples to check around each boundary for camera cuts
-
-
-def _max_diff_in_window(diffs, center_idx, half_window=CUT_WINDOW // 2):
-    """Return max frame diff within a window around center_idx."""
-    lo = max(0, center_idx - half_window)
-    hi = min(len(diffs), center_idx + half_window + 1)
-    return max(diffs[lo:hi]) if hi > lo else 0
-
-
-GAP_RED_THRESH = 1.3  # R/G ratio threshold for "elevated" (close-up shots during night)
-GAP_ELEVATED_FRACTION = 0.6  # fraction of gap samples that must be elevated to merge
-GAP_MIN_FLOOR = 1.05  # minimum R/G in gap — below this means genuine daytime (blocks merge)
-MAX_MERGE_GAP = 100   # max gap duration (seconds) for ratio-based merging
-# Max gap (seconds) for camera-cut merging. The cut rule had no bound and
-# S23's cut-heavy editing chained a night to stray red flashes 45 minutes
-# later (a flash preceded by a cut, after a night that ended on a cut),
-# producing 50-80 minute "nights". Longer in-night gaps are the evidence
-# pass's job.
-MAX_CUT_MERGE_GAP = 180
-# Max gap (seconds) that may be bridged on day-evidence grounds: two red
-# bursts with no day evidence between them are the same night. Newer
-# seasons (S23) cut away from the red table for minutes at a time (the
-# wolves' masked discussion, the night graphic), which fragments a night
-# into bursts that neither the camera-cut nor the ratio rule can reconnect.
-# The longest genuine in-night gap seen is 152s (S23E26 G3, wolves'
-# discussion). The pre-game red-light segment (cards dealt) sits 186-256s
-# before the first night with no sidebar after it either, so a gap that
-# long may only be bridged when the broadcast shows phase banners (S23+):
-# there the first night's start banner keeps the pre-game segment apart.
-# Without banners (S21/S22) the cap stays at the legacy 120s.
-MAX_EVIDENCE_GAP = 240
-MAX_EVIDENCE_GAP_NO_BANNERS = 120
-# A red burst must be at least this long (seconds) to take part in
-# evidence-based merging. Shorter flashes (a red costume in a close-up
-# hitting the corner ROI for one sample) must neither extend a night nor
-# break a chain of real bursts.
-MIN_EVIDENCE_FRAGMENT = 6
-
-# A gap shorter than this is never a day: the shortest real day seen is the
-# ~30s self-destruct day. Only longer gaps get the phase-banner checks.
-BANNER_MIN_GAP = 20
-# Where the S23 phase banners show relative to the light transitions (s)
-DAWN_BANNER_WINDOW = 24   # "天亮请睁眼" appears within this long after red-off
-NIGHT_BANNER_LEAD = 12    # "天黑请闭眼" appears from this long before red-on
-NIGHT_BANNER_LAG = 6      # ... until this long after
-
-
-def merge_clusters(clusters, timestamps, ratios, diffs, cut_thresh=CUT_THRESH,
-                   gap_is_night=None):
-    """Merge clusters whose boundaries are camera cuts (not real lighting changes),
-    or whose gap still has elevated R/G ratios (night never ended, just close-ups).
-
-    Uses frame-to-frame pixel difference to distinguish:
-    - Camera cuts (large diff): close-up ↔ table view during same night → merge
-    - Real transitions (small diff): actual lighting change → keep separate
-
-    At each cluster boundary, check if the transition is a camera cut by
-    looking at max diff in a window of CUT_WINDOW samples around the
-    boundary.  A camera cut can land a few samples before or after the
-    red/non-red threshold crossing (e.g. on a borderline frame just
-    inside the cluster).  If BOTH the exit and entry are camera cuts,
-    the gap is close-ups during an ongoing night → merge.
-
-    Also merges when enough of the gap has elevated R/G ratios (≥ GAP_RED_THRESH),
-    indicating the camera is on close-up shots during an ongoing night.
-    Close-up R/G (~1.5-2.1) is clearly above normal daylight (~1.0-1.2), but
-    not above S22's purple daylight (~1.6), so at least one boundary must be
-    a camera cut: two gradual boundaries are a day on the table shot.
-    Uses a fraction-based check (GAP_ELEVATED_FRACTION) to tolerate occasional
-    brief dips below threshold during close-ups, with a floor check (GAP_MIN_FLOOR)
-    to reject gaps that contain genuine daytime samples (R/G < 1.05).
-
-    gap_is_night(t0, t1, check_sidebar) (see _make_gap_checker) vetoes a
-    merge across a gap of at least BANNER_MIN_GAP when the broadcast's own
-    phase banners say a day lay in between (S23+ shows "天亮请睁眼" at dawn
-    and "天黑请闭眼" at every night start, so a self-destruct day whose
-    boundaries happen to be camera cuts is not swallowed).
-    """
-    if not clusters:
-        return []
-
-    merged = [clusters[0]]
-    for cs, ce in clusters[1:]:
-        prev_end = merged[-1][1]
-        exit_idx = np.searchsorted(timestamps, prev_end, side='right')
-        exit_diff = _max_diff_in_window(diffs, exit_idx)
-
-        entry_idx = np.searchsorted(timestamps, cs, side='left')
-        entry_diff = _max_diff_in_window(diffs, entry_idx)
-
-        gap_duration = cs - prev_end
-        join = False
-
-        # Both transitions are camera cuts → gap is close-ups during night
-        if (exit_diff >= cut_thresh and entry_diff >= cut_thresh
-                and gap_duration <= MAX_CUT_MERGE_GAP):
-            join = True
-
-        # Gap with elevated R/G ratios → close-up shots during night. The
-        # camera must have left the table at one end at least: with both
-        # ends gradual the light went off and on again over the table, which
-        # is a day whatever its colour. S22 lights some short days purple
-        # (R/G ~1.6), and this rule merged nights across them (S22E47 G1
-        # 28:27-28:57, S22E49 G3 27:15-27:38)
-        elif (gap_duration <= MAX_MERGE_GAP and exit_idx < entry_idx
-              and max(exit_diff, entry_diff) >= cut_thresh):
-            gap_ratios = ratios[exit_idx:entry_idx]
-            if len(gap_ratios) > 0:
-                elevated_frac = np.mean(gap_ratios >= GAP_RED_THRESH)
-                if (elevated_frac >= GAP_ELEVATED_FRACTION
-                        and gap_ratios.min() >= GAP_MIN_FLOOR):
-                    join = True
-
-        if (join and gap_is_night is not None and gap_duration >= BANNER_MIN_GAP
-                and not gap_is_night(prev_end, cs, check_sidebar=False)):
-            join = False
-
-        if join:
-            merged[-1] = (merged[-1][0], ce)
-        else:
-            merged.append((cs, ce))
-    return merged
-
-
-def merge_by_day_evidence(phases, gap_is_night, timestamps, diffs,
-                          cut_thresh=CUT_THRESH, min_fragment=MIN_EVIDENCE_FRAGMENT,
-                          max_gap=MAX_EVIDENCE_GAP):
-    """Second merge pass: join consecutive substantial phases whose gap (at
-    most max_gap) was created by the camera leaving the table and
-    contains no day evidence: no dawn banner after the first burst, no
-    night-start banner at the second, and the sidebar never seen between.
-
-    "The camera left" = at least one gap boundary is a camera cut (frame
-    diff >= cut_thresh at the exact boundary sample). A genuine short day
-    between two nights (S21/S22 games often have a self-destruct followed
-    by an immediate second night ~30s later) shows the light going off and
-    on while the camera stays on the table: gradual boundaries, so it is
-    never joined even though no sidebar appears in those 30s.
-
-    Only phases at least min_fragment long take part: a stray one-sample
-    flash neither extends a night nor interrupts a chain of real bursts
-    (it is skipped and later dropped by the minimum-duration filter).
-    """
-    if gap_is_night is None or len(phases) < 2:
-        return phases
-    out = []
-    last = None  # index in out of the last substantial phase
-    for s, e in phases:
-        if e - s < min_fragment:
-            out.append((s, e))
-            continue
-        if last is not None:
-            ps, pe = out[last]
-            gap = s - pe
-            exit_idx = np.searchsorted(timestamps, pe, side='right')
-            entry_idx = np.searchsorted(timestamps, s, side='left')
-            cut_at_boundary = (_max_diff_in_window(diffs, exit_idx, 0) >= cut_thresh
-                               or _max_diff_in_window(diffs, entry_idx, 0) >= cut_thresh)
-            if 0 < gap <= max_gap and cut_at_boundary and gap_is_night(pe, s):
-                out[last] = (ps, e)
-                # tiny phases that now fall inside the merged span are absorbed
-                out = out[:last + 1] + [q for q in out[last + 1:] if not (ps <= q[0] and q[1] <= e)]
-                continue
-        out.append((s, e))
-        last = len(out) - 1
-    return sorted(out)
+# ── Joining the bursts of red light of one night ──
+# A burst shorter than this (seconds) whose light neither came on nor went off
+# over the table shot is something red in a close-up (a costume, a can): three
+# of those once made a 110 s "night" of a duel in the middle of a day (S24E01 G2)
+MIN_BURST = 6
+# So long (s) a burst may be interrupted, as by somebody in front of the corner.
+# Not where the light was seen to change (Burst)
+MAX_BLINK = 7
+# Longest gap (seconds) between two bursts of one night, with no day in
+# evidence between them: where the studio screen tells day from night, and
+# where it does not. The wolves' discussion alone keeps the camera off the
+# table for 152 s (S23E26 G3).
+MAX_GAP_SCREENS = 300
+MAX_GAP = 180
+# A light seen to go off or to come on over the table (Burst.dark / .lit) means
+# day; only for gaps of this length (s), as the shortest day lasted 24 s, after a
+# self-destruct (S22E49 G3): too short for the sidebar to show
+MIN_DAY = 16
+# The light changed if the redness of the picture's whole lower half did, by this
+# much (0.11-0.6 at 118 real changes). Up to 0.08 it is one corner's: somebody
+# stepping out of a red pillar's way (S23E26 G2), a costume
+GLOW_STEP = 0.10
+# Where the studio screen's pictures show relative to the light's changes (s)
+DAWN_LEAD = 2            # 天亮请睁眼: from this long before the light goes off
+DAWN_LAG = 24            # ... until this long after
+NIGHT_LEAD = 12          # 天黑请闭眼: from this long before the light turns red
+NIGHT_LAG = 6            # ... until this long after
+# A night whose light changed while the camera was elsewhere starts / ends at
+# the studio screen's picture when that shows this close to its red light (s)
+SCREEN_REACH = 60
+# Early role boards (broadcast.early_boards): frames BOARD_STEP apart are
+# searched for a trace of the board, which fades in and out
+BOARD_STEP = 0.1
+BOARD_TRACE = 0.06   # share of the board in a cross-fade
+BOARD_PAD = 1.0      # s of cover beyond its first and last trace (the player looks 4 times
+                     # a second, half as often in video time at double speed)
+# An unlit night lasts from 天黑请闭眼 to 天亮请睁眼, at most this long (s)
+UNLIT_MAX = 600
+# A night that shows neither light nor studio screen is still heard: the
+# commentators talk for HEARD_MIN s and more, over a picture that is neither
+# their own (a break) nor a day's with its sidebar
+HEARD_MIN = 40   # all nights but one last 39 s and more
+HEARD_LEAD = 6   # s they may take to begin (known nights: 95% within 6)
+HEARD_DIP = 10   # s they may fall silent
 
 
 class _Evidence:
-    """OCR and a capture, loaded on first use and shared by every
-    day-evidence check (cluster gaps, card-tour day checks, the dawn search
-    for a first night without red light)."""
+    """What tells day from night besides the light. The player sidebar and the
+    studio screen are recognised in the scan's samples (see broadcast.py);
+    OCR, loaded on first use, only confirms each once. Where the scan can't
+    tell, every question goes to OCR."""
 
-    def __init__(self, video_path):
+    def __init__(self, video_path, scan):
         self.video_path = video_path
+        self.scan = scan
+        self.screens = PhaseScreens(scan.t, scan.thumbs, self._read_banner)
         self.ocr = None
+        self._sidebar = None
 
-    def load(self):
+    def _load(self):
         if self.ocr is None:
             from analyze_names import _init_ocr
             self.ocr = _init_ocr()
             self.cap = cv2.VideoCapture(self.video_path)
             self.fps = self.cap.get(cv2.CAP_PROP_FPS)
-        return self.ocr, self.cap, self.fps
+
+    def frame_at(self, t):
+        self._load()
+        self.cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(max(0.0, t) * self.fps)))
+        ok, frame = self.cap.read()
+        return frame if ok else None
+
+    def _read_banner(self, t):
+        from analyze_names import banner_in_frame
+        frame = self.frame_at(t)
+        return None if frame is None else banner_in_frame(self.ocr, frame)
+
+    def _read_sidebar(self, t):
+        from analyze_names import sidebar_visible
+        frame = self.frame_at(t)
+        return frame is not None and sidebar_visible(self.ocr, frame)
+
+    def is_board(self, t):
+        from analyze_names import role_board_visible
+        frame = self.frame_at(t)
+        return frame is not None and role_board_visible(self.ocr, frame)
+
+    @property
+    def sidebar(self):
+        """Per scan sample: is the sidebar up? None when it wasn't learned."""
+        if self._sidebar is None:
+            on = sidebar_presence(self.scan.t, self.scan.strips, self.scan.t[-1] + SCAN_INTERVAL)
+            if on is not None:
+                shown = self.scan.t[on]
+                if not any(self._read_sidebar(shown[int(len(shown) * f)]) for f in (0.5, 0.25, 0.75)):
+                    on = None
+            print("  Player sidebar: " + ("not recognised, using OCR" if on is None else
+                                          f"up in {on.mean():.0%} of the samples, first at {_fmt(shown[0])}"))
+            self._sidebar = (on,)
+        return self._sidebar[0]
 
     def sidebar_at(self, t):
         """Is the player sidebar on screen at time t?"""
-        from analyze_names import sidebar_visible
-        ocr, cap, fps = self.load()
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(max(0.0, t) * fps)))
-        ok, frame = cap.read()
-        return bool(ok and sidebar_visible(ocr, frame))
+        if self.sidebar is None:
+            return self._read_sidebar(t)
+        i = min(int(round(t / SCAN_INTERVAL)), len(self.sidebar) - 1)
+        return bool(self.sidebar[max(0, i)])
+
+    def sidebar_between(self, t0, t1):
+        """Does the sidebar show anywhere in (t0, t1)?"""
+        if self.sidebar is None:
+            return any(self._read_sidebar(t) for t in np.arange(t0 + 5, t1, 10))
+        return bool(self.sidebar[(self.scan.t > t0) & (self.scan.t < t1)].any())
+
+    def first_sidebar(self, t0, t1):
+        """First time in [t0, t1] the sidebar shows (to ~2 s), or None."""
+        if self.sidebar is not None:
+            shown = self.scan.t[self.sidebar & (self.scan.t >= t0) & (self.scan.t <= t1)]
+            return float(shown[0]) if len(shown) else None
+        t = t0
+        while t <= t1:
+            if self._read_sidebar(t):
+                lo, hi = max(t0, t - DAWN_SEARCH_STEP), t
+                while hi - lo > 2:
+                    mid = (lo + hi) / 2
+                    lo, hi = (lo, mid) if self._read_sidebar(mid) else (mid, hi)
+                return hi
+            t += DAWN_SEARCH_STEP
+        return None
 
     def close(self):
         if self.ocr is not None:
             self.cap.release()
 
 
-def _make_gap_checker(video_path, clusters, evidence):
-    """Lazy day-evidence checker shared by merge_clusters and
-    merge_by_day_evidence, or None when no gap between clusters is short
-    enough to qualify (then no OCR is loaded).
-
-    gap_is_night(t0, t1, check_sidebar=True) is False when the gap between a
-    red-off at t0 and the next red-on at t1 holds day evidence:
-    - gaps of at least BANNER_MIN_GAP: a dawn banner within DAWN_BANNER_WINDOW
-      after t0, or a night-start banner around t1 (S23+ broadcasts; a
-      self-destruct day is ~30s and never brings the sidebar back)
-    - with check_sidebar: the player sidebar seen anywhere in the gap
-    Results are cached per gap; OCR frames are sampled sparsely.
-    """
-    gaps = [cs - pe for (_, pe), (cs, _) in zip(clusters, clusters[1:])]
-    if not any(0 < g <= MAX_EVIDENCE_GAP for g in gaps):
-        return None
-    state = {}
-    cache = {}
-
-    def _load():
-        if "sidebar" not in state:
-            from analyze_names import day_evidence_in, banner_seen
-            print("  Checking cluster gaps for day evidence (phase banners + sidebar OCR)...")
-            state["sidebar"] = day_evidence_in
-            state["banner"] = banner_seen
-        return evidence.load()
-
-    def gap_is_night(t0, t1, check_sidebar=True):
-        if t1 <= t0:
-            return True
-        key = (t0, t1, check_sidebar)
-        if key in cache:
-            return cache[key]
-        ocr, cap, fps = _load()
-        day = False
-        if t1 - t0 >= BANNER_MIN_GAP:
-            day = (state["banner"](ocr, cap, fps, t0, t0 + DAWN_BANNER_WINDOW, "dawn")
-                   or state["banner"](ocr, cap, fps, t1 - NIGHT_BANNER_LEAD,
-                                      t1 + NIGHT_BANNER_LAG, "night"))
-        if not day and check_sidebar:
-            day = state["sidebar"](ocr, cap, fps, t0, t1)
-        cache[key] = not day
-        return cache[key]
-
-    def has_banners():
-        """Does this broadcast show phase banners? Decided from the night-start
-        banner at the first substantial red bursts (S23+: yes; S21/S22: no)."""
-        if "has_banners" not in state:
-            ocr, cap, fps = _load()
-            starts = [cs for cs, ce in clusters if ce - cs >= MIN_EVIDENCE_FRAGMENT][:3]
-            state["has_banners"] = any(
-                state["banner"](ocr, cap, fps, cs - NIGHT_BANNER_LEAD, cs + NIGHT_BANNER_LAG, "night")
-                for cs in starts)
-            print(f"  Phase banners {'found' if state['has_banners'] else 'not found'} "
-                  f"at the first night start(s)")
-        return state["has_banners"]
-
-    gap_is_night.has_banners = has_banners
-    return gap_is_night
+def _day_between(t0, t1, evidence):
+    """Does a day lie between a burst of red light ending at t0 and one
+    starting at t1? True when the sidebar shows, or the studio screen's dawn
+    picture after the first or its nightfall picture at the second."""
+    screens = evidence.screens
+    return (evidence.sidebar_between(t0, t1)
+            or bool(screens.between("dawn", t0 - DAWN_LEAD, min(t1, t0 + DAWN_LAG)))
+            or any(a > t0 for a, _ in screens.between("night", t1 - NIGHT_LEAD, t1 + NIGHT_LAG)))
 
 
-def filter_cut_bounded_phases(phases, timestamps, diffs, cut_thresh=CUT_THRESH):
-    """Remove phases whose outer entry AND exit are both camera cuts.
+class Burst(NamedTuple):
+    """A stretch of red light. lit / dark: the light was seen to come on / go
+    off, over a shot the camera stayed on; False where it cut to or from the
+    light."""
+    start: float
+    end: float
+    lit: bool
+    dark: bool
 
-    A real night phase starts and ends with gradual lighting changes
-    (small diff, same scene).  If BOTH boundaries are camera cuts, the
-    "night" is just the camera briefly showing a red-lit scene — not a
-    real day/night transition.
-    """
-    result = []
-    for s, e in phases:
-        entry_idx = np.searchsorted(timestamps, s, side='left')
-        entry_diff = _max_diff_in_window(diffs, entry_idx)
 
-        exit_idx = np.searchsorted(timestamps, e, side='right')
-        exit_diff = _max_diff_in_window(diffs, exit_idx)
+def _glow(thumbs):
+    """_frame_redness of the whole lower half of the picture, per sample."""
+    b, g, r = np.moveaxis(thumbs[:, 9:].astype(np.float32).mean(axis=(1, 2)), 1, 0)
+    return r / (np.maximum(b, g) + 1)
 
-        if entry_diff >= cut_thresh and exit_diff >= cut_thresh:
-            continue  # both boundaries are camera cuts → FP
-        result.append((s, e))
-    return result
+
+def red_bursts(scan):
+    """The bursts of red light (see MIN_BURST), earliest first."""
+    cuts, glow = camera_cuts(scan.thumbs), _glow(scan.thumbs)
+
+    def on_shot(i, step, n):
+        """Up to n samples from i on in direction step, without a cut."""
+        out = []
+        for j in range(i + step, i + (n + 1) * step, step):
+            if not 0 <= j < len(cuts) or cuts[max(j, j - step)]:
+                break
+            out.append(j)
+        return out
+
+    def changed(i, step):
+        """Did the light change right outside a burst's edge sample i?"""
+        off = next((j for j in on_shot(i, step, 2) if scan.red[j] < OFF_THRESH), None)
+        return off is not None and glow[[i] + on_shot(i, -step, 2)].max() - glow[off] >= GLOW_STEP
+
+    out, off = [], 0     # off: the sample after the last burst
+    for s, e in find_red_clusters(scan.t, scan.red):
+        on, last = np.searchsorted(scan.t, (s, e))
+        lit, dark = changed(on, -1), changed(last, +1)
+        if out and not lit:
+            if not out[-1].dark and s - out[-1].end <= MAX_BLINK:
+                out[-1], off = out[-1]._replace(end=e, dark=dark), last + 1
+                continue
+            if out[-1].dark and e - s < MIN_BURST and not cuts[off:on + 1].any():
+                # The light went off over this very shot and did not come back: a
+                # red dress walks past (S23E28 G1, as the last night ends)
+                continue
+        out.append(Burst(s, e, lit, dark))
+        off = last + 1
+    return [b for b in out if b.end - b.start >= MIN_BURST or b.lit or b.dark]
+
+
+def same_night(a, b, evidence):
+    """Do two bursts of red light, one after the other, belong to one night?
+    Not when a day is in evidence between them, or when the light was seen to
+    go off after the one or to come on for the other (see MIN_DAY): inside a
+    night the camera leaves the light and comes back to it."""
+    gap = b.start - a.end
+    if gap > (MAX_GAP_SCREENS if evidence.screens.known else MAX_GAP):
+        return False
+    if gap >= MIN_DAY and (a.dark or b.lit):
+        return False
+    return not _day_between(a.end, b.start, evidence)
+
+
+def join_bursts(bursts, cards, evidence):
+    """The bursts grouped into nights: a list of lists. A card viewing between
+    two of them (a re-deal) always separates them."""
+    nights = []
+    for b in bursts:
+        last = nights[-1][-1] if nights else None
+        if (last and not any(last.end <= start < b.start for start, _ in cards)
+                and same_night(last, b, evidence)):
+            nights[-1].append(b)
+        else:
+            nights.append([b])
+    return nights
+
+
+def _is_night(bursts, evidence):
+    """Is a group of bursts a night? Not when it is short, and not when its
+    light was never seen to come on or go off: that is a red-lit scene. The
+    studio screen at either end, or three bursts and more (a night whose outer
+    ones happen to begin and end on cuts), make up for that."""
+    s, e = bursts[0].start, bursts[-1].end
+    if e - s < MIN_PHASE_DURATION or s <= 0:   # red from the first frame on: the intro
+        return False
+    screens = evidence.screens
+    return bool(len(bursts) >= 3 or any(b.lit or b.dark for b in bursts)
+                or screens.between("night", s - NIGHT_LEAD, s + NIGHT_LAG)
+                or screens.between("dawn", e - DAWN_LEAD, e + DAWN_LAG))
 
 
 def _frames(cap, fps, t0, t1, step=REFINE_STEP):
@@ -613,6 +500,45 @@ def refine_boundaries(video_path, phases, threshold=RED_THRESH):
     return refined
 
 
+def _reach_screens(phases, nights, evidence):
+    """Start / end a night at the studio screen's picture where the camera was
+    off the table when the light changed: the red light then shows late or is
+    last seen early, and the close-ups in between carry the players' roles.
+    nights: the bursts behind each phase, for whether the change was seen."""
+    out = []
+    for k, ((s, e), bursts) in enumerate(zip(phases, nights)):
+        lo = phases[k - 1][1] if k else 0.0
+        hi = phases[k + 1][0] if k + 1 < len(phases) else float("inf")
+        if not bursts[0].lit:
+            fall = evidence.screens.between("night", max(lo, s - SCREEN_REACH), s + NIGHT_LAG)
+            if fall and fall[-1][0] < s and not evidence.sidebar_between(fall[-1][0], s):
+                s = fall[-1][0]
+        if not bursts[-1].dark:
+            dawn = evidence.screens.between("dawn", e, min(hi, e + SCREEN_REACH))
+            if dawn and not evidence.sidebar_between(e, dawn[0][0]):
+                e = max(e, dawn[0][0])
+        out.append((s, e))
+    return out
+
+
+def unlit_nights(phases, scan, evidence):
+    """Nights without any red light (S24E08 G1's third: the studio stayed blue),
+    from the studio screen: a nightfall picture no known night accounts for,
+    up to the next dawn picture, or to the sidebar's return. Right after a
+    night it is the wrong picture, shown by mistake (S24E08 G3)."""
+    found = []
+    for a, b in evidence.screens.night:
+        if any(s - NIGHT_LEAD <= a <= e + MIN_DAY for s, e in phases + found):
+            continue
+        limit = min([s for s, _ in phases if s > a] + [a + UNLIT_MAX, float(scan.t[-1])])
+        dawns = [d for d, _ in evidence.screens.between("dawn", b, limit)]
+        end = dawns[0] if dawns else evidence.first_sidebar(b + SCAN_INTERVAL, limit)
+        if end is not None and end - a >= MIN_PHASE_DURATION and not evidence.sidebar_between(b, end - 1):
+            print(f"  Unlit night {_fmt(a)} - {_fmt(end)} (from the studio screen)")
+            found.append((a, end))
+    return found
+
+
 # ── Card viewing (看牌) and the first night ──
 # The first night falls as the card-viewing tour ends: the director cuts from
 # the last close-up to the table and the judge says "天黑请闭眼"; the red light
@@ -644,65 +570,31 @@ DAWN_SEARCH_TO = 600
 DAWN_SEARCH_STEP = 20
 
 
-def _mute_cards(timestamps, ratios, cards):
-    """Ratios with the red light ignored before the first tour ends and
-    inside every tour: no night precedes the card viewing, and the red
-    tablecloth behind some seats reads as night light in the tour's
-    close-ups."""
-    ratios = ratios.copy()
-    ratios[timestamps < cards[0][1]] = 0.0
+def _mute_cards(scan, cards):
+    """The scan with the red light ignored before the first card viewing ends
+    and inside every one: no night precedes the first, and the red tablecloth
+    behind some seats reads as night light in a tour's close-ups."""
+    red = scan.red.copy()
+    red[scan.t < cards[0][1]] = 0.0
     for cs, ce in cards[1:]:
-        ratios[(timestamps >= cs) & (timestamps < ce)] = 0.0
-    return ratios
+        red[(scan.t >= cs) & (scan.t < ce)] = 0.0
+    return scan._replace(red=red)
 
 
-def _cut_out_cards(phases, cards):
-    """Remove the card tours from merged phases (a merge may bridge one)."""
-    for cs, ce in cards:
-        out = []
-        for s, e in phases:
-            if e <= cs or s >= ce:
-                out.append((s, e))
-                continue
-            if s < cs:
-                out.append((s, cs))
-            if e > ce:
-                out.append((ce, e))
-        phases = out
-    return phases
-
-
-def first_sidebar_after(evidence, t0, t1, step=DAWN_SEARCH_STEP):
-    """First time in [t0, t1] the sidebar shows (to ~2 s), or None."""
-    t = t0
-    while t <= t1:
-        if evidence.sidebar_at(t):
-            lo, hi = max(t0, t - step), t
-            while hi - lo > 2:
-                mid = (lo + hi) / 2
-                if evidence.sidebar_at(mid):
-                    hi = mid
-                else:
-                    lo = mid
-            return hi
-        t += step
-    return None
-
-
-def _cover_span(timestamps, thumbs, cs, ce, limit):
+def _cover_span(scan, cs, ce, limit):
     """The commentators covering the night after the card viewing at cs..ce:
     when the set shown just before it returns within COVER_WITHIN of ce and
     stays (gaps < COVER_GAP) for at least COVER_MIN, (that set's median
     thumbnail, the set's last scan sample before limit), else None. Also
     what tells a hidden-roles broadcast's split screen from other grids
-    (analyze_cards.find_grid)."""
-    pre = (timestamps >= cs - 10) & (timestamps <= cs - 2)
+    (analyze_cards.find_grids)."""
+    pre = (scan.t >= cs - 10) & (scan.t <= cs - 2)
     if pre.sum() < 3:
         return None
-    ref = np.median(thumbs[pre].astype(np.float32), axis=0)
-    m = (timestamps > ce) & (timestamps < limit)
-    dist = np.abs(thumbs[m].astype(np.float32) - ref).mean(axis=(1, 2, 3))
-    hits = timestamps[m][dist < COVER_SAME]
+    ref = np.median(scan.thumbs[pre].astype(np.float32), axis=0)
+    m = (scan.t > ce) & (scan.t < limit)
+    dist = np.abs(scan.thumbs[m].astype(np.float32) - ref).mean(axis=(1, 2, 3))
+    hits = scan.t[m][dist < COVER_SAME]
     if not len(hits) or hits[0] > ce + COVER_WITHIN:
         return None
     last = hits[0]
@@ -715,11 +607,11 @@ def _cover_span(timestamps, thumbs, cs, ce, limit):
     return ref, float(last)
 
 
-def _covered_night_end(video_path, timestamps, thumbs, cs, ce, limit):
+def _covered_night_end(video_path, scan, cs, ce, limit):
     """End of a night the broadcast covers with the commentators (the set
     shown just before the tour at cs..ce), or None when it does not go back
     to that set right after the tour (see COVER_*)."""
-    cover = _cover_span(timestamps, thumbs, cs, ce, limit)
+    cover = _cover_span(scan, cs, ce, limit)
     if cover is None:
         return None
     ref, last = cover
@@ -743,7 +635,7 @@ def _covered_night_end(video_path, timestamps, thumbs, cs, ce, limit):
     return end if end is not None else last + SCAN_INTERVAL
 
 
-def _link_first_nights(results, cards, evidence, duration, video_path, timestamps, thumbs):
+def _link_first_nights(results, cards, evidence, duration):
     """Start the night after each card tour where the tour ends, inserting
     it when it was missed (see CARD_NIGHT_LINK)."""
     for k, (cs, ce) in enumerate(cards):
@@ -756,12 +648,12 @@ def _link_first_nights(results, cards, evidence, duration, video_path, timestamp
             continue
         limit = min(ce + DAWN_SEARCH_TO, nxt, duration - 1)
         print(f"  No night follows the card viewing at {_fmt(ce)}:")
-        dawn = _covered_night_end(video_path, timestamps, thumbs, cs, ce, limit)
+        dawn = _covered_night_end(evidence.video_path, evidence.scan, cs, ce, limit)
         if dawn is not None:
             print(f"    the commentators cover it until {_fmt(dawn)}")
         else:
             print("    looking for the first day's sidebar...")
-            dawn = first_sidebar_after(evidence, ce + DAWN_SEARCH_FROM, limit)
+            dawn = evidence.first_sidebar(ce + DAWN_SEARCH_FROM, limit)
         if dawn is None:
             print("    sidebar not found; first night left undetected")
         elif first is not None and first["start"] < dawn:
@@ -772,96 +664,177 @@ def _link_first_nights(results, cards, evidence, duration, video_path, timestamp
     return sorted(results, key=lambda p: p["start"])
 
 
+def heard_nights(results, cards, scan, evidence, levels):
+    """Stretches that only the sound tells to be night (see HEARD_MIN), as
+    [(start, end)]. results: the nights found so far, which the sound is learned
+    from; levels: from listen()."""
+    if levels is None:
+        print("  No sound to listen to (no sound track, or no ffmpeg)")
+    if levels is None or not results or not cards or evidence.sidebar is None:
+        return []
+    t, x = features(levels)
+    sample = np.clip(np.rint(t / SCAN_INTERVAL).astype(int), 0, len(scan.t) - 1)
+    day = evidence.sidebar[sample]
+    inside, near = np.zeros(len(t), bool), np.zeros(len(t), bool)
+    for p in results:
+        inside |= (t > p["start"] + 5) & (t < p["end"] - 5)
+        near |= (t > p["start"] - 5) & (t < p["end"] + 5)
+    heard = commentary(t, x, inside, day & ~near)
+    if heard is None:
+        return []
+
+    # What else they talk over: everything up to the last card viewing (the first
+    # deal's night is known already), and their own set in a break
+    in_night = np.zeros(len(scan.t), bool)
+    for p in results:
+        in_night |= (scan.t > p["start"]) & (scan.t < p["end"])
+    breaks = off_game(scan.t, scan.thumbs, cards[0][0], in_night, evidence.sidebar & ~in_night)
+    if breaks is None:
+        return []
+    other = breaks[sample] | day | near | (t < cards[-1][1] + 5)
+
+    found, start, last = [], None, None
+    for i in range(len(t) + 1):
+        ends = i == len(t) or other[i]
+        if start is not None and (ends or t[i] - t[last] > HEARD_DIP):
+            if t[last] - t[start] >= HEARD_MIN and not day[last:].any():
+                # No day follows: they may talk over the final role board
+                board = first_board(scan.t, scan.thumbs, t[start], t[last], evidence.is_board)
+                last = last if board is None else max(start, int(np.searchsorted(t, board)))
+            if t[last] - t[start] >= HEARD_MIN:
+                before = np.flatnonzero(other[:start])
+                s = max(t[start] - HEARD_LEAD, t[before[-1]] + 1 if len(before) else 0.0)
+                print(f"  Night heard, not seen: {_fmt(s)} - {_fmt(t[last])}")
+                found.append((round(float(s), 2), round(float(t[last]) + EXIT_BUFFER, 2)))
+            start = None
+        if not ends and heard[i]:
+            start, last = i if start is None else start, i
+    return found
+
+
+def _add_heard(results, heard):
+    """The nights with the heard stretches added. One that begins or ends
+    closer to a known night than any day lasts (MIN_DAY) is more of that
+    night; between two nights that close, what was seen of them counts."""
+    for s, e in heard:
+        beside = [p for p in results if p["start"] < e + MIN_DAY and p["end"] > s - MIN_DAY]
+        if not beside:
+            results.append({"start": s, "end": e})
+        elif len(beside) == 1:
+            beside[0].update(start=min(s, beside[0]["start"]), end=max(e, beside[0]["end"]))
+    return sorted(results, key=lambda p: p["start"])
+
+
 def _fmt(t):
     m, sec = divmod(int(t), 60)
     h, m = divmod(m, 60)
     return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
 
 
-def analyze_phases(video_path, num_workers=0, scan=None):
-    """Detect the card-viewing tours and the night phases.
+def _board_spans(video_path, showings):
+    """Exact (start, end) of early role boards: each fades in and out within a
+    sample interval of the samples that show it. Everything from the first to
+    the last frame with a trace of the board counts."""
+    cap = cv2.VideoCapture(video_path)
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    spans = []
+    for a, b, board in showings:
+        lo, hi = max(0.0, a - 2 * SCAN_INTERVAL), b + 2 * SCAN_INTERVAL
+        seen = []
+        for t, frame in _frames(cap, fps, lo, hi, BOARD_STEP):
+            seen.append((t, _thumb_colour(frame).astype(np.float32)))
+        first = next((t for t, th in seen if a - SCAN_INTERVAL <= t <= a and _blend(th, board, seen[0][1]) > BOARD_TRACE), a)
+        last = next((t for t, th in reversed(seen) if b <= t <= b + SCAN_INTERVAL and _blend(th, board, seen[-1][1]) > BOARD_TRACE), b)
+        spans.append((round(max(0.0, first - BOARD_PAD), 2), round(last + BOARD_PAD, 2)))
+    cap.release()
+    return spans
 
-    Returns {"night_phases": [{start, end}], "card_phases": [{start, end}]}.
-    num_workers: 0=auto, 1=sequential, N=use N workers for frame scanning.
-    scan: scan_corner_redness() output to reuse (development: re-running the
-    rest of the pipeline without the minutes-long scan).
+
+def _blend(thumb, board, scene):
+    """Share of `board` in a cross-fade between it and `scene` (0-1)."""
+    d = board - scene
+    return float(((thumb - scene) * d).sum() / max((d * d).sum(), 1.0))
+
+
+def analyze_phases(video_path, num_workers=0, scan=None, levels=None):
+    """Detect the card viewing, the night phases and early role boards.
+
+    Returns {"night_phases", "card_phases", "board_phases"}, each a list of
+    {start, end}. num_workers: 0=auto, 1=sequential, N=use N workers for frame
+    scanning. scan, levels: scan_video() and listen() output to reuse
+    (development: re-running the rest without the minutes-long scan).
     """
+    if levels is None:
+        listener = ThreadPoolExecutor(1)
+        listening = listener.submit(listen, video_path)
+        listener.shutdown(wait=False)
     if scan is None:
-        print("Scanning bottom corners for ambient light changes...")
-        scan = scan_corner_redness(video_path, num_workers)
-    timestamps, ratios, diffs, motions, thumbs = scan
+        print("Scanning the video (light, motion, sidebar)...")
+        scan = scan_video(video_path, num_workers)
 
-    if len(timestamps) == 0:
+    if len(scan.t) == 0:
         print("No frames scanned.")
-        return {"night_phases": [], "card_phases": []}
+        return {"night_phases": [], "card_phases": [], "board_phases": []}
 
     from analyze_cards import find_card_phases  # imports this module's scan helpers
 
-    duration = int(timestamps[-1]) + SCAN_INTERVAL
-    evidence = _Evidence(video_path)
+    duration = scan.t[-1] + SCAN_INTERVAL
+    evidence = _Evidence(video_path, scan)
     try:
         print("Looking for the card viewing (看牌)...")
-        cards = find_card_phases(video_path, timestamps, motions, ratios,
-                                 sidebar_at=evidence.sidebar_at, thumbs=thumbs)
+        cards = find_card_phases(video_path, scan, evidence.sidebar_at)
         if cards:
-            ratios = _mute_cards(timestamps, ratios, cards)
+            scan = _mute_cards(scan, cards)
         else:
             print("  No card viewing found")
 
-        clusters = find_red_clusters(timestamps, ratios)
-        print(f"  Found {len(clusters)} red cluster(s)")
+        # Red light with the sidebar up is something red in a daytime close-up
+        bursts = red_bursts(scan)
+        if bursts and evidence.sidebar is not None:
+            bursts = [b for b in bursts
+                      if evidence.sidebar[(scan.t >= b.start) & (scan.t <= b.end)].mean() < 0.5]
+        print(f"  Found {len(bursts)} burst(s) of red light")
 
-        gap_is_night = _make_gap_checker(video_path, clusters, evidence)
-        phases = merge_clusters(clusters, timestamps, ratios, diffs, gap_is_night=gap_is_night)
-        if gap_is_night is not None:
-            gaps = [cs - pe for (_, pe), (cs, _) in zip(phases, phases[1:])]
-            max_gap = MAX_EVIDENCE_GAP_NO_BANNERS
-            if any(MAX_EVIDENCE_GAP_NO_BANNERS < g <= MAX_EVIDENCE_GAP for g in gaps) and gap_is_night.has_banners():
-                max_gap = MAX_EVIDENCE_GAP
-            phases = merge_by_day_evidence(phases, gap_is_night, timestamps, diffs, max_gap=max_gap)
-        phases = _cut_out_cards(phases, cards)
+        # The studio screen's pictures, at the changes of the light seen over
+        # the table (the first night's comes with the cut from the card viewing)
+        red = scan.red >= RED_THRESH
+        screens = evidence.screens
+        falls = [b.start for b in bursts if b.lit or any(0 <= b.start - e <= 6 for _, e in cards)]
+        if screens.learn("night", falls, red):
+            screens.learn("dawn", [b.end for b in bursts if b.dark], red)
+        print(f"  Studio screen: {len(screens.night)} nightfall / {len(screens.dawn)} dawn picture(s)"
+              if screens.known else "  Studio screen: no nightfall / dawn pictures in this broadcast")
 
-        # Filter phases bounded by camera cuts on both sides (not real transitions).
-        # A phase assembled from several red bursts is a real night whose outer
-        # bursts happen to begin/end on cuts, so it is exempt.
-        def _n_clusters(s, e):
-            return sum(1 for cs, ce in clusters if cs >= s and ce <= e)
-        multi = [(s, e) for s, e in phases if _n_clusters(s, e) >= 3]
-        single = [(s, e) for s, e in phases if _n_clusters(s, e) < 3]
-        phases = sorted(filter_cut_bounded_phases(single, timestamps, diffs) + multi)
-
-        # Filter by minimum duration
-        phases = [(s, e) for s, e in phases if e - s >= MIN_PHASE_DURATION]
-
-        # Filter phases starting at the very beginning (intro red lighting, not real night)
-        phases = [(s, e) for s, e in phases if s > 0]
+        nights = [g for g in join_bursts(bursts, cards, evidence) if _is_night(g, evidence)]
 
         # Pin each boundary to the actual light transition, then add buffers
-        phases = refine_boundaries(video_path, phases)
-        results = []
-        for s, e in phases:
-            results.append({
-                "start": round(max(0, s - ENTRY_BUFFER), 2),
-                "end": round(min(duration - 1, e + EXIT_BUFFER), 2),
-            })
-        results = _link_first_nights(results, cards, evidence, duration, video_path, timestamps, thumbs)
+        phases = refine_boundaries(video_path, [(g[0].start, g[-1].end) for g in nights])
+        phases = _reach_screens(phases, nights, evidence)
+        phases = sorted(phases + unlit_nights(phases, scan, evidence))
+        results = [{"start": round(max(0, s - ENTRY_BUFFER), 2), "end": round(min(duration - 1, e + EXIT_BUFFER), 2)}
+                   for s, e in phases]
+        results = _link_first_nights(results, cards, evidence, duration)
+        if levels is None:
+            levels = listening.result()
+        results = _add_heard(results, heard_nights(results, cards, scan, evidence, levels))
+
+        boards = []
+        if results or cards:
+            game_on = min([p["end"] for p in results] + [e for _, e in cards])
+            boards = _board_spans(video_path, early_boards(scan.t, scan.thumbs, game_on, evidence.is_board))
     finally:
         evidence.close()
 
-    card_phases = [{"start": round(s, 2), "end": round(e, 2)} for s, e in cards]
-    print(f"Found {len(card_phases)} card viewing(s)")
-    for p in card_phases:
-        print(f"  {_fmt(p['start'])} - {_fmt(p['end'])} ({p['end'] - p['start']:.0f}s)")
-    print(f"Found {len(results)} night phase(s)")
-    for p in results:
-        print(f"  {_fmt(p['start'])} - {_fmt(p['end'])} ({p['end'] - p['start']:.0f}s)")
-
-    return {"night_phases": results, "card_phases": card_phases}
-
-
-def analyze_night_phases(video_path, num_workers=0):
-    """Night phases only (see analyze_phases)."""
-    return analyze_phases(video_path, num_workers)["night_phases"]
+    out = {"night_phases": results,
+           "card_phases": [{"start": round(s, 2), "end": round(e, 2)} for s, e in cards],
+           "board_phases": [{"start": s, "end": e} for s, e in boards]}
+    for key, what in (("card_phases", "card viewing(s)"), ("night_phases", "night phase(s)"),
+                      ("board_phases", "early role board(s)")):
+        if out[key] or key != "board_phases":
+            print(f"Found {len(out[key])} {what}")
+        for p in out[key]:
+            print(f"  {_fmt(p['start'])} - {_fmt(p['end'])} ({p['end'] - p['start']:.0f}s)")
+    return out
 
 
 if __name__ == "__main__":

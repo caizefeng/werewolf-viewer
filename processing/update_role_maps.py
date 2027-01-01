@@ -4,7 +4,7 @@ night detection and without touching manual edits.
 
 Re-analyze (analyze.py, the library's ↻) replaces everything in
 metadata.json, including hand-corrected night phases and masks. This tool
-only re-scans the sidebar roles (about 2 minutes per video) and rewrites
+only re-reads the sidebar's roles (about half a minute per video) and rewrites
 role_map and hidden_roles; name_masks are refreshed only when the user never
 edited them (no original_name_masks field).
 

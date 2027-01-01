@@ -15,28 +15,8 @@ import sys
 import time
 from contextlib import contextmanager
 
-# Ground truth from CLAUDE.md (±2s tolerance for buffered boundaries)
-GROUND_TRUTH = {
-    "65R0r19JyYk": [
-        (751, 1025), (1781, 1981), (2011, 2163), (3488, 3631),
-    ],
-    "EC-1bimFjo4": [
-        (448, 504), (949, 1130), (1691, 1958), (1995, 2207), (2784, 2914),
-    ],
-    "-ESYZWvQMH4": [
-        (504, 743), (4388, 4579), (6365, 6505), (7752, 7866), (8716, 8756),
-    ],
-    "ZusP81Ycn-U": [
-        (454, 688), (4968, 5231), (5266, 5405), (6290, None),
-    ],
-    "ieLaR4NBPz4": [
-        (672, 908), (2070, 2328), (2358, 2542),
-    ],
-    "Xk65eicHSyw": [
-        (1004, 1268), (2530, 2760), (4252, 4416), (5358, 5482),
-    ],
-}
-TOLERANCE = 5
+from benchmark import check_phases, video_path
+from ground_truth import GAMES
 
 
 @contextmanager
@@ -60,18 +40,6 @@ def fmt_dur(s):
     return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
 
 
-def check_gt(phases, gt):
-    if len(phases) != len(gt):
-        return False, f"count {len(phases)} vs {len(gt)}"
-    issues = []
-    for i, (p, (gs, ge)) in enumerate(zip(phases, gt)):
-        if abs(p["start"] - gs) > TOLERANCE:
-            issues.append(f"P{i} start Δ{p['start']-gs:+d}")
-        if ge is not None and abs(p["end"] - ge) > TOLERANCE:
-            issues.append(f"P{i} end Δ{p['end']-ge:+d}")
-    return (not issues, "; ".join(issues) if issues else "all match")
-
-
 def get_duration(path):
     import cv2
     cap = cv2.VideoCapture(path)
@@ -81,17 +49,13 @@ def get_duration(path):
 
 
 def main():
-    base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    vids_dir = os.path.join(base, "videos")
+    from analyze_night import analyze_phases    # benchmark.py put processing/ on the path
 
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-    from analyze_night import analyze_night_phases
-
-    ids = sys.argv[1:] if len(sys.argv) > 1 else list(GROUND_TRUTH.keys())
+    ids = sys.argv[1:] if len(sys.argv) > 1 else list(GAMES)
     available = []
     for vid in ids:
-        p = os.path.join(vids_dir, vid, "video.mp4")
-        if os.path.exists(p):
+        p = video_path(vid)
+        if p:
             available.append((vid, p))
         else:
             print(f"  skip {vid}: not found")
@@ -111,7 +75,7 @@ def main():
     print("=" * 74)
     print(f"  Videos: {len(available)}  |  Total duration: {fmt_dur(total_video_dur)}")
     for vid, _ in available:
-        gt = "  [GT]" if vid in GROUND_TRUTH else ""
+        gt = "  [GT]" if vid in GAMES else ""
         print(f"    {vid:<20} {fmt_dur(durations[vid]):>10}{gt}")
     print()
 
@@ -130,23 +94,23 @@ def main():
         # Sequential
         print("  sequential (workers=1) ... ", end="", flush=True)
         with timer() as ts:
-            phases_seq = analyze_night_phases(path, num_workers=1)
-        print(f"{fmt_t(ts['elapsed'])}  ({len(phases_seq)} phases)")
+            phases_seq = analyze_phases(path, num_workers=1)
+        print(f"{fmt_t(ts['elapsed'])}  ({len(phases_seq['night_phases'])} nights)")
 
         # Parallel
         print("  parallel   (workers=3) ... ", end="", flush=True)
         with timer() as tp:
-            phases_par = analyze_night_phases(path, num_workers=0)
-        print(f"{fmt_t(tp['elapsed'])}  ({len(phases_par)} phases)")
+            phases_par = analyze_phases(path, num_workers=0)
+        print(f"{fmt_t(tp['elapsed'])}  ({len(phases_par['night_phases'])} nights)")
 
         match = phases_seq == phases_par
         sp = ts["elapsed"] / tp["elapsed"] if tp["elapsed"] > 0 else 0
 
         gt_ok = None
         gt_detail = ""
-        gt_entry = GROUND_TRUTH.get(vid)
-        if gt_entry:
-            gt_ok, gt_detail = check_gt(phases_par, gt_entry)
+        if vid in GAMES:
+            wrong = check_phases(phases_par, GAMES[vid])
+            gt_ok, gt_detail = not wrong, "; ".join(wrong)
 
         print(f"  → speedup {sp:.2f}x  |  match={match}  |  GT={'PASS' if gt_ok else 'FAIL' if gt_ok is False else 'N/A'}")
         if gt_ok is False:
@@ -163,7 +127,7 @@ def main():
             "id": vid, "dur": dur,
             "seq_t": ts["elapsed"], "par_t": tp["elapsed"],
             "speedup": sp, "match": match,
-            "gt_ok": gt_ok, "phases": len(phases_par),
+            "gt_ok": gt_ok, "phases": len(phases_par["night_phases"]),
             "rate_seq": rate_seq, "rate_par": rate_par,
         })
 
@@ -192,7 +156,7 @@ def main():
 
     avg_name = sum(name_times) / len(name_times)
     print(f"\n  Avg name detection: {fmt_t(avg_name)}")
-    print(f"  (PaddleOCR scans 1000s–1300s range; time is ~constant per video)")
+    print(f"  (64 looks at the video, then 2-4 OCR calls: about the same for every video)")
 
     # ═══════════════════════════════════════════════════════════════════════
     # Phase 3: Full Pipeline Projection
@@ -271,7 +235,7 @@ def main():
     print(f"  Parallel throughput:         {avg_rate:.0f}x realtime  ({fmt_dur(total_video_dur)} in {fmt_t(t_par)})")
     print(f"  Results identical (seq==par): {'YES — all videos' if all_m else 'NO — differences found'}")
     print(f"  Ground truth validation:      {'ALL PASS' if all_g else 'SOME FAILURES'}")
-    print(f"  Name detection (avg):         {fmt_t(avg_name)}  (PaddleOCR, constant per video)")
+    print(f"  Name detection (avg):         {fmt_t(avg_name)}  (PaddleOCR, about the same for every video)")
     print()
 
 

@@ -13,6 +13,7 @@ function getElements() {
     video: document.getElementById("video"),
     wrapper: document.getElementById("video-wrapper"),
     nightOverlay: document.getElementById("night-overlay"),
+    boardOverlay: document.getElementById("board-overlay"),
     nameMasks: document.getElementById("name-masks"),
     toggleMasks: document.getElementById("toggle-masks"),
     maskModeBtn: document.getElementById("mask-mode-btn"),

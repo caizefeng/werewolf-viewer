@@ -643,7 +643,6 @@ body.instance-dev {
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: opacity 0.5s ease;
   overflow: hidden;
 }
 
@@ -678,9 +677,32 @@ body.instance-dev {
   50% { opacity: 1; }
 }
 
+/* Fades only on its way out: fading in, it would show what it should cover */
 #night-overlay.hidden {
   opacity: 0;
   pointer-events: none;
+  transition: opacity 0.5s ease;
+}
+
+/* Cover for a role board shown before the end of the game (player.js
+   _updateBoardCover): there at once, a fade would let the board through */
+#board-overlay {
+  z-index: 11;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(ellipse at 50% 40%, #1a1622 0%, #100d18 55%, #0a0810 100%);
+}
+
+#board-overlay .board-text {
+  font-size: 0.95rem;
+  letter-spacing: 0.06em;
+  color: rgba(255, 255, 255, 0.45);
+  user-select: none;
+}
+
+#board-overlay.hidden {
+  display: none;
 }
 
 /* Why the video cannot play here (player.js _cannotPlay): over the black
@@ -718,7 +740,6 @@ body.instance-dev {
   position: absolute;
   /* no border: the opaque fill must reach the very edge of the box, or a
      1px sliver of video shows at the frame edge in Full mode */
-  transition: opacity 0.3s ease;
   pointer-events: none;
   overflow: hidden;
 }
@@ -818,8 +839,10 @@ body.instance-dev {
   left: 0;
 }
 
+/* (there at once, like the night overlay, and fading out) */
 .name-mask.hidden {
   opacity: 0;
+  transition: opacity 0.3s ease;
 }
 
 /* Resize handle on name masks */
@@ -2667,6 +2690,7 @@ html.pseudo-fs body {
 
   /* ...so the overlays cover the video only, not the bar below it */
   #video-wrapper:not(.is-fs) > #night-overlay,
+  #video-wrapper:not(.is-fs) > #board-overlay,
   #video-wrapper:not(.is-fs) > #video-message,
   #video-wrapper:not(.is-fs) > #name-masks {
     height: auto;

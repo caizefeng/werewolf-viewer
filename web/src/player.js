@@ -61,6 +61,7 @@ export class WerewolfPlayer {
     this.video = elements.video;
     this.wrapper = elements.wrapper;
     this.nightOverlay = elements.nightOverlay;
+    this.boardOverlay = elements.boardOverlay;
     this.nameMasksContainer = elements.nameMasks;
     this.toggleBtn = elements.toggleMasks;
     this.maskModeBtn = elements.maskModeBtn;
@@ -119,6 +120,8 @@ export class WerewolfPlayer {
   _bindEvents() {
     // Video events
     this.video.addEventListener("timeupdate", () => this._onTimeUpdate());
+    // A seek's first picture is painted before the next timeupdate
+    this.video.addEventListener("seeking", () => this._coverSeekTarget());
     // playing starts the countdown that hides the controls (after a tap on
     // play no mouse move follows to start it)
     this.video.addEventListener("play", () => {
@@ -264,6 +267,7 @@ export class WerewolfPlayer {
       this._loadReveal();
       this.createNameMasks();
       this._updateMaskVisibility(this.video.currentTime);
+      this._updateBoardCover(this.video.currentTime);
       this._renderNightMarkers();
       this._renderRolePanel();
       return true;
@@ -280,6 +284,7 @@ export class WerewolfPlayer {
       this._renderRolePanel();
       this.isNight = false;
       this._updateNightState();
+      this._updateBoardCover(0);
       this.statusEl.textContent = `Failed to load metadata: ${err.message}`;
       console.error("Failed to load metadata:", err);
       return false;
@@ -308,6 +313,7 @@ export class WerewolfPlayer {
     this._renderRolePanel();
     this.isNight = false;
     this._updateNightState();
+    this._updateBoardCover(0);
     this.statusEl.textContent = "";
   }
 
@@ -1276,8 +1282,31 @@ export class WerewolfPlayer {
 
     // Name masks only appear after the first night ends
     this._updateMaskVisibility(t);
+    this._updateBoardCover(t);
 
     this._updateProgress();
+  }
+
+  // A seek's first picture can show before the timeupdate that ends the seek:
+  // put up the covers its target needs at once. None comes off here, as the
+  // old picture stays until then.
+  _coverSeekTarget() {
+    if (!this.metadata) return;
+    const t = this.video.currentTime;
+    const within = (list) => (list || []).some((p) => t >= p.start && t <= p.end);
+    if (within(this.metadata.night_phases) || within(this.metadata.board_phases)) {
+      this._onTimeUpdate();
+    } else if (this._masksDue(t)) {
+      this.nameMasksContainer.querySelectorAll(".name-mask").forEach((el) => el.classList.remove("hidden"));
+    }
+  }
+
+  // The full role board belongs to the end of the game, but an operator can
+  // put it up for a moment much earlier (metadata board_phases, from the
+  // analysis): cover the whole picture then, while masks are on.
+  _updateBoardCover(t) {
+    const up = this.masksEnabled && (this.metadata?.board_phases || []).some((p) => t >= p.start && t <= p.end);
+    this.boardOverlay?.classList.toggle("hidden", !up);
   }
 
   _updateNightState() {
@@ -1301,20 +1330,19 @@ export class WerewolfPlayer {
   }
 
   _updateMaskVisibility(t) {
-    const masks = this.nameMasksContainer.querySelectorAll(".name-mask");
-    if (!this.masksEnabled) {
-      masks.forEach((el) => el.classList.add("hidden"));
-      return;
-    }
-    // Role names appear in the sidebar once the first night ends, and the
-    // night overlay covers everything during nights. The card viewing (看牌)
-    // ends as that night begins, so masks show from whichever ends first: a
-    // first night the analysis missed then cannot leave day 1 unmasked. With
-    // neither detected stay masked throughout.
+    const shown = this._masksDue(t) && !this.isNight;   // the night overlay covers everything
+    this.nameMasksContainer.querySelectorAll(".name-mask").forEach((el) => el.classList.toggle("hidden", !shown));
+  }
+
+  // Can the sidebar show roles at t? It appears once the first night ends. The
+  // card viewing (看牌) ends as that night begins, so masks count from
+  // whichever ends first: a first night the analysis missed then cannot leave
+  // day 1 unmasked. With neither detected they stay on throughout.
+  _masksDue(t) {
+    if (!this.masksEnabled) return false;
     const firstEnd = (list) => (list?.length ? list.reduce((a, b) => (a.start <= b.start ? a : b)).end : Infinity);
     const rolesFrom = Math.min(firstEnd(this.metadata?.night_phases), firstEnd(this.metadata?.card_phases));
-    const shouldShow = rolesFrom === Infinity || (t >= rolesFrom && !this.isNight);
-    masks.forEach((el) => el.classList.toggle("hidden", !shouldShow));
+    return rolesFrom === Infinity || t >= rolesFrom;
   }
 
   // ── Night markers on progress bar ──
@@ -1588,6 +1616,7 @@ export class WerewolfPlayer {
 
     // Re-evaluate mask visibility based on current time
     this._updateMaskVisibility(this.video.currentTime);
+    this._updateBoardCover(this.video.currentTime);
   }
 
   _updateMaskToggleBtn() {

@@ -27,15 +27,18 @@ werewolf_viewer/
 │   ├── requirements.txt   # Dependencies: yt-dlp, paddleocr, paddlepaddle (3.3.1, 3.2.2 on Windows), opencv-python
 │   ├── platform_compat.py # What differs on Windows: venv path, UTF-8 output, rename retries (no-ops elsewhere)
 │   ├── analyze.py         # Main pipeline: runs night + name analysis (parallel by default)
-│   ├── analyze_night.py   # Night phase detection via R/G color ratio + frame diffs (threaded)
-│   ├── analyze_cards.py   # Card-viewing (看牌) detection: seat tour (camera motion) or 2x2 split screen
-│   ├── analyze_names.py   # Role name detection via PaddleOCR (lazy frame sampling)
+│   ├── analyze_night.py   # The scan (threaded) and the nights: red light, sidebar, studio screen, sound
+│   ├── analyze_cards.py   # Card-viewing (看牌) detection: 2x2 split screen or seat tour (camera motion)
+│   ├── broadcast.py       # What repeats in a broadcast, learned from its own pixels: sidebar, studio screen, role board, breaks
+│   ├── sound.py           # Nights by ear: the commentators or the players (ffmpeg + a linear classifier per game)
+│   ├── analyze_names.py   # Roles, sides and masks: PaddleOCR on the sidebar's role columns
 │   ├── models/            # Local PaddleOCR model weights (gitignored, fetched on first use)
 │   │   ├── PP-OCRv6_medium_det/  # Text detection model (in use, ~59MB)
 │   │   ├── PP-OCRv6_medium_rec/  # Text recognition model (in use, ~73MB)
 │   │   └── PP-OCRv5_server_*/    # Previous models, only benchmark_ocr.py uses them (~165MB)
-│   ├── benchmarks/        # Performance benchmarks (tracked; the dir is in .gitignore, so new files need git add -f)
-│   │   ├── benchmark.py       # Parallel vs sequential + ground truth validation
+│   ├── benchmarks/        # Ground truth and benchmarks (tracked; the dir is in .gitignore, so new files need git add -f)
+│   │   ├── ground_truth.py    # Card viewings, nights, early boards and roles of 74 broadcasts, read off their frames
+│   │   ├── benchmark.py       # The analysis against that ground truth (--roles, --sequential)
 │   │   ├── benchmark_full.py  # Night + name + full pipeline profiling
 │   │   ├── benchmark_hardware.py  # Full-analysis time + peak memory on this machine (README "Processing time")
 │   │   └── benchmark_ocr.py   # OCR model configuration benchmark (server vs mobile)
@@ -44,7 +47,7 @@ werewolf_viewer/
 │   └── <video-id>/
 │       ├── video.mp4      # Downloaded video file (H.264 + AAC, plays in every browser; the analysis reads it)
 │       ├── info.json      # {title, video_id} from YouTube
-│       ├── metadata.json  # {night_phases, name_masks, role_map, ...} from analysis
+│       ├── metadata.json  # {night_phases, card_phases, board_phases, name_masks, role_map, ...} from analysis
 │       └── viewer_state.json  # {bookmarked, position, duration, ...} bookmark + resume point
 ├── tests/                 # Browser end-to-end tests on the synthetic demo library
 │   ├── requirements.txt   # playwright
@@ -151,8 +154,10 @@ python3 processing/analyze.py --video-id="VIDEO_ID" --sequential --workers 1
 python3 processing/analyze_night.py videos/<id>/video.mp4
 python3 processing/analyze_night.py videos/<id>/video.mp4 --workers 1  # sequential
 
-# Benchmark parallel vs sequential on all ground truth videos
-cd processing/benchmarks && python3 benchmark.py
+# Check the analysis against the ground truth: every game of it on disk (videos/,
+# videos-dev/), or the given IDs; --roles reads the roles too, --sequential
+# compares a one-thread scan. After any change to the analysis
+python3 processing/benchmarks/benchmark.py [ID ...] [--roles] [--sequential]
 
 # Comprehensive benchmark: night + name detection + full pipeline profiling
 cd processing/benchmarks && python3 benchmark_full.py                    # all GT videos
@@ -279,7 +284,8 @@ needs an elevated terminal.
   Download, analysis, open, play. A clone under `狼人 杀\` with a home under `家\`: first-run model download, analysis,
   both instances, deploy. Node 22 from a zip without fnm; Node 26 without corepack (clear error), with pnpm (works)
 - Not tested: Windows 10, Python 3.12 / 3.13 on Windows, Windows on ARM, a real phone against a Windows server (the LAN
-  path was checked from the Mac with curl)
+  path was checked from the Mac with curl); nor anything of the 2026-12-31 rewrite of the analysis (the fast scan, the
+  sound through ffmpeg, the tiled OCR): the figures and results above are the version's before it
 
 ## License (since 2026-12-08)
 User requests, 2026-12-08: "Choose a LICENSE that prevent commercial use and make sure all used code also open-source",
@@ -341,378 +347,212 @@ just want a stricter open-source license" and "Yes then use AGPL-3.0 and push".
 
 ## Algorithm Notes
 
-### Night Phase Detection (analyze_night.py)
-- Samples frames every 2 seconds using grab+read, tracking a frame-index
-  cursor (`pos`) so each sample lands on `round(sec * fps)` — frame-accurate
-  for fractional frame rates (a fixed skip count would drift ~56s/hour at 29.97 fps)
-- **Threaded scanning**: splits video into segments, scans in parallel with `ThreadPoolExecutor`
-  - Default: 3 threads (optimal; diminishing returns beyond 3 due to I/O contention)
-  - Each thread opens its own `VideoCapture` and seeks to its segment start
-  - Boundary diffs handled correctly: each thread reads one extra frame before its segment
-  - Revert to sequential: `--workers 1`
-- Computes R/G color ratio from bottom-left and bottom-right corners
-  - **Why this feature (feature study 2026-10-15, 520 night + 520 day frames from the 13 GT videos)**:
-    per frame, corner-max R/G is the best cheap color feature (day frames are tightly ~1.1, p90 <= 1.4
-    in every season, so the 2.5 threshold has a wide margin and daytime "red" is < 1%); corner-min,
-    lower-half red-pixel fraction, whole-frame red dominance and a red-hue mask were all worse on
-    both axes. Its real limit is COVERAGE, not correctness: 25-30% of true-night frames in every
-    season are not red at all because the camera is on close-ups or a graphic. That is why nights are
-    assembled temporally (clusters + camera-cut structure) and, since S23, bridged with non-lighting
-    evidence (sidebar absence). A night the camera never shows as a red table is still undetectable
-  - Other cues checked: the "天黑请闭眼" night-start banner and the "天亮请睁眼" dawn banner exist
-    only in S23 broadcasts (absent at all six S21/S22 starts) and last ~6s, so they cannot be the
-    primary signal, but they are decisive DAY evidence where they exist and the merge passes use
-    them (banner_in_frame, since S23E26); the top "第X天" day counter is intermittent and one
-    operator skipped a number (E24 labelled day 2 as 第三天; E26G3's 34s day 2 never got one);
-    Apple Vision cannot read the vertical sidebar labels. Sidebar absence is the only night cue
-    found to hold across S21-S23
-  - ROI: upper half of bottom 12% strip (h*0.88 to h*0.93), avoids UI overlays
-  - Uses max(left, right) R/G ratio per frame
-  - R/G >= 2.5 = red ambient light (night), ~1.0 = normal (day)
-- Computes frame-to-frame pixel diff (`cv2.absdiff`, mean) to distinguish:
-  - Real day/night transitions: small diff (~20-30), same scene with lighting change
-  - Camera cuts (close-up ↔ table): large diff (~60-80), different scene
-- Pipeline (`analyze_phases`, which returns `{night_phases, card_phases}`; `analyze_night_phases`
-  is the nights-only wrapper the benchmarks use): scan → **find_card_phases** (看牌, see below) →
-  **_mute_cards** (red samples before the first tour's end and inside every tour are ignored: no
-  night precedes the card viewing, and the tour's close-ups of the red tablecloth read as night
-  light) → find_red_clusters → merge_clusters → **merge_by_day_evidence** → **_cut_out_cards** (a
-  merge never bridges a tour) → filter_cut_bounded_phases → filter by min duration (35s) →
-  **refine_boundaries** → add buffers → **_link_first_nights**. All OCR (gap checks, banner checks,
-  the card search's day checks, the dawn search) shares one lazily loaded `_Evidence` (OCR + capture),
-  so OCR loads only when something needs it
-- **_link_first_nights** (CARD_NIGHT_LINK=90): the night after each tour starts exactly where the
-  tour ends -- the cut from the last seat close-up to the table, when the judge says 天黑请闭眼 (user
-  request 2026-10-25: "the 看牌 phase can also be used to correct the beginning and the end of the
-  first night"). A red night starting inside the tour (S22 first nights started 10-40 s early on the
-  red tablecloth: E47G1 7:13 instead of 7:43, E48G3, E49G2; E49G1's even started at 0:16) or up to
-  90 s after it is pinned there; S21's red light comes on 2-7 s after the cut, which the older ground
-  truth used. If no night starts within 90 s the first night was missed and is inserted:
-  - **hidden-roles broadcasts** (whose nights analyze.py no longer writes, see "Hidden-roles
-    broadcasts" below; this stays benchmarked) show the table for 5-10 s, then cover the night with the
-    commentators -- the very set shown just before the tour -- and cut back at dawn (S22E47 G2/G3,
-    S22E48 G1). `_covered_night_end` (the set test is `_cover_span`, shared with the split-screen
-    search): the pre-tour set (median 32x18 colour thumbnail of the scan
-    samples 10-2 s before the tour) must return within COVER_WITHIN (30 s) of the tour and stay
-    (mean thumbnail difference < COVER_SAME 20, gaps < COVER_GAP 12 s) for >= COVER_MIN (30 s); the
-    night ends when it leaves (refined at 0.25 s), or when the red light goes off on the table it cuts
-    back to (S22E47 G2: 13:32 -> 13:35, EXIT_BUFFER added). Was the first sidebar sighting, 35-50 s late
-  - otherwise (S22E48 G2: the studio never switched the red light on for night 1, 8:43-13:17, so masks
-    stayed off for all of day 1; user report 2026-10-25) the night runs to the first sidebar sighting
-    (`first_sidebar_after`: OCR every DAWN_SEARCH_STEP=20 s from DAWN_SEARCH_FROM=150 s after the tour up
-    to DAWN_SEARCH_TO=600 s, then bisected to ~2 s): 13:52, ~35 s late but never early. Matching the
-    night's opening table shot can't do better there: dawn only removes the commentators'
-    picture-in-picture, a 14.5-16 vs 11-14 mean-difference change, too close to separate reliably
-- `analyze_phases(..., scan=...)` reuses a saved `scan_corner_redness()` result (timestamps, ratios,
-  diffs, motions, thumbs) so the rest of the pipeline can be iterated without the minutes-long scan
-- The scan also records `motions` (each 2 s sample reads the frame MOTION_DT = 0.25 s later and stores
-  the mean change of 32x18 grey thumbnails: camera motion or a cut, for the card search) and `thumbs`
-  (the sample's 32x18 colour thumbnail, ~1.7 KB, for recognising the pre-tour set). Cost: none
-  measurable on a 1080p60 broadcast (300 s segment, one thread: 52.8 s vs 55.1 s without; decoding
-  dominates); +40% only on the synthetic demo games, which decode almost for free. The card
-  search's fine scans add ~10-25 s per candidate (usually 1-3), plus 1-2 OCR checks each.
-  Threaded and sequential scans give identical arrays (checked on the demo game)
-- **refine_boundaries**: a raw boundary from the 2s grid is only known to within one interval, which
-  made the overlay lead vary between ~1s and ~4s. Each boundary window — (start−2s, start] for red-on,
-  [end, end+2s) for red-off — is re-scanned at `REFINE_STEP` (0.25s) by seeking once and decoding
-  sequentially (`_scan_window`), so buffers apply to the actual light transition. Output times are
-  floats (2 decimals). Buffers: `ENTRY_BUFFER=2.0` before red-on, `EXIT_BUFFER=1.0` after red-off
-- **merge_clusters**: merges adjacent red clusters when EITHER: (1) BOTH exit and entry boundaries are camera cuts (diff >= 40), using a 3-sample window around each boundary, and the gap is at most MAX_CUT_MERGE_GAP=180s (the cut rule used to be unbounded; S23's cut-heavy editing chained a night to stray red flashes up to 45 minutes later, yielding 50-80 minute "nights" on S23E25), OR (2) the gap is ≤100s and at least 60% of gap samples have R/G ≥ GAP_RED_THRESH (1.3) with no sample below GAP_MIN_FLOOR (1.05), indicating close-up shots during an ongoing night (close-up R/G ~1.5-2.1 vs daytime ~1.0-1.2), AND at least one of the two boundaries is a camera cut (window diff >= 40: the camera left the table). The fraction-based check tolerates occasional brief dips while the floor prevents merging across genuine daytime gaps. The cut condition was added 2026-10-26 (user report: S22E49 G3's nights 3 and 4 came out as one): S22 lights some short days PURPLE, R/G 1.55-1.6 on the table shot, which passes the ratio test, and when the camera stays on the table through dawn and dusk both boundaries are gradual -- the light going off and on again, i.e. a day. Of the 8 ratio joins in 31 games only those two had no cut at either end, and both were such days (S22E49 G3 27:15-27:38, S22E47 G1 28:27-28:57); the other six (S21 F2J0QK_3gUo x2, Jnf_dLaVNMU, WkVPdddUiio; S23 3oifxz_xLr4, 40RdPP2AuMs) are a dimmer red table inside a ground-truth night, each with a cut at one end. Either rule is vetoed for a gap of at least `BANNER_MIN_GAP=20`s when the phase banners show a day lay between (`gap_is_night(..., check_sidebar=False)`): an S23 self-destruct day can end on a cut-sized diff (61 at E26G3's dawn, the studio light jumps red→purple), so the cut rule alone is not safe there.
-- **merge_by_day_evidence** (second pass, S23+): newer seasons cut away from the red table for
-  over a minute at a time during a night (the wolves' masked close-ups, the night graphic), so a
-  night arrives as 14-60s red bursts that neither rule above reconnects, and each burst then dies
-  to the 35s minimum (S23E24G1's first night was missed entirely; its second night was split).
-  Day evidence = (1) the player sidebar on screen (visible throughout a day, never inside a
-  night), or (2) S23+ phase banners: "天亮请睁眼" within DAWN_BANNER_WINDOW=24s after the first
-  burst's red-off, or "天黑请闭眼" from NIGHT_BANNER_LEAD=12s before to NIGHT_BANNER_LAG=6s after
-  the second burst's red-on (banner_in_frame OCRs the top-center crop every 3s; the night banner
-  precedes the red light by up to ~8s). Banners are checked only for gaps >= BANNER_MIN_GAP=20s.
-  They were added for S23E26 G3, whose 34s self-destruct day (dawn 30:00, 自爆 30:20, night
-  30:34) never brought the sidebar back, so sidebar evidence alone glued nights 2 and 3 into a
-  7-minute "night". Two substantial bursts (>= MIN_EVIDENCE_FRAGMENT=6s) at most
-  MAX_EVIDENCE_GAP=240s apart (longest real in-night gap seen: 152s, E26G3's wolves' discussion
-  during night 1; the cap was 120s before E26, which split that night) are joined if (a) at least
-  one gap boundary is a camera cut (frame diff >= CUT_THRESH at the exact boundary sample: the
-  camera LEFT the table) and (b) no day evidence lies between them. **The 240s cap applies only
-  when the broadcast shows phase banners** (`gap_is_night.has_banners()`: a night-start banner at
-  one of the first three substantial bursts, checked only if some gap is 120-240s); otherwise
-  `MAX_EVIDENCE_GAP_NO_BANNERS=120` as before. Reason: the pre-game red-light card-dealing segment
-  sits 186-256s before the first night with no sidebar after it, and in S21/S22 (no banners)
-  nothing else tells it from an in-night gap -- a flat 240s cap glued it onto the first night of
-  65R0r19JyYk, Xk65eicHSyw and F2J0QK_3gUo. With banners, the first night's 天黑请闭眼 keeps it apart.
-  (a) is what keeps S21/S22 intact: those games often have a self-destruct followed by an immediate
-  second night ~30s later with no sidebar in between, but there the light goes off and on while the
-  camera stays on the table (gradual boundaries, diffs 10-36), whereas S23 fragments always end on a
-  cut (diffs 50-84). Without (a) six of the nine reference videos merged real night pairs. Sightings come from
-  analyze_names.sidebar_visible (OCR of the narrow role-column strips, >= 3 role/未知 labels) sampled
-  every 10s inside candidate gaps only, so OCR is loaded lazily and only runs for a few minutes of
-  video (_make_gap_checker). Tiny flashes (a red costume in a close-up) neither extend a night nor
-  break a chain. Boundaries stay red-light based (refined), never extended by evidence
-- **filter_cut_bounded_phases**: removes phases where BOTH outer boundaries are camera cuts (both entry and exit diffs >= 40) — these are brief red-lit scenes, not real night phases. Phases assembled from >= 3 bursts are exempt (a real night whose outer bursts begin/end on cuts)
-- Constants: `RED_THRESH=2.5`, `CUT_THRESH=40`, `GAP_RED_THRESH=1.3`, `GAP_ELEVATED_FRACTION=0.6`, `GAP_MIN_FLOOR=1.05`, `MAX_MERGE_GAP=100`, `MAX_CUT_MERGE_GAP=180`, `MAX_EVIDENCE_GAP=240`, `MAX_EVIDENCE_GAP_NO_BANNERS=120`, `MIN_EVIDENCE_FRAGMENT=6`, `BANNER_MIN_GAP=20`, `DAWN_BANNER_WINDOW=24`, `NIGHT_BANNER_LEAD=12`, `NIGHT_BANNER_LAG=6`, `MIN_PHASE_DURATION=35`, `ENTRY_BUFFER=2.0`, `EXIT_BUFFER=1.0`, `REFINE_STEP=0.25`, `SCAN_INTERVAL=2`, `CUT_WINDOW=3`
-- Performance (2026-10-29, `benchmarks/benchmark_hardware.py` on this Mac mini: Apple M4, 4 performance +
-  6 efficiency cores, 16 GB; every video is 1080p60 H.264, ~1.65 GB per hour, decoded in software by
-  OpenCV): the corner scan decodes every frame, ~1.2 min per hour of video with 3 threads inside a full
-  analysis (~1.05 alone; ~2 on the AV1 downloads before 2026-10-29; ~40 s per hour on 720p video; GPU
-  decoding via VideoToolbox was slower due to GPU→CPU transfer overhead). The card search adds ~15 s
-  and the lazy OCR evidence checks (banners every 3s in short windows, sidebar every 10s inside
-  candidate gaps) 0-1.7 min (a hidden-roles game has few candidates); the role-OCR subprocess runs
-  1.7-3.6 min alongside. Full analysis 1.7-4.1 min for 45-148 min games (AV1: 3.1-6.7), 5.0-7.3 cores
-  busy on average, peak RSS 2.9-3.6 GB (main 1.3-1.9 GB + OCR child 1.6-1.7 GB). Two at once (the
-  server's default slots): 5.1 + 5.3 min against 2.9 + 3.7 alone, ~25% more throughput (AV1: ~14%),
-  6.0 GB together. Efficiency cores only (`taskpolicy -c background`): 2.0x as long on AV1; the H.264
-  rerun (11.2 min) shared those cores with macOS's mediaanalysisd and does not count. Downloads: see
-  the throttling note under Key Commands. The README's Requirements section quotes these numbers;
-  re-measure after changes that move them (a macOS daemon held 1-1.5 cores in both runs: audiomxd
-  2026-10-26, mediaanalysisd 2026-10-29)
+### Season 24 (2026-12-31)
+User request: "I want you to refine and optimize the night detecting and role masking algorithm for the new season 24 and
+test it extensively. I guess the visual signal might change a bit. In order to do that you will need to generate ground
+truth yourself by checking the video carefully." S24 had aired E01-E11 by then, 35 games, 45.1 h.
+- **What S24 changed**, and what the code of 2026-10 (git 18bc712) made of it (11 games run: nights
+  right in 6, card viewing missed in 5, roles read but every villager's side wrong):
+  - night light: the red floor reads R/G 2.45-2.55, right at the old threshold, so nights fell apart (E06 G3), and the
+    studio's purple day light reads 1.6, like the close-ups of a night. A picture of the judge covers the bottom right
+    corner for much of the night, the commentators stand in the bottom middle. Some nights have no red light at all (the
+    third of E08 G1, the second and third of E09 G1). Red things in a duel's close-ups became a 110 s "night" (E01 G2)
+  - card viewing: always the split screen (since S23E28), now for 18-85 s, its vertical seam up to 3 px off the centre
+    since E11 (not found); E01 G1 shows it for only 4 s (the players check their cards in the table shot first)
+  - ribbons: villagers' are brown, which counted as red: **every villager was marked as a wolf** in all games; the
+    Christmas evening (E08) has other ribbons, sidebar and set, with golden wolves
+  - the watermark touches seat 12's label, so the two were read as one text; notes run to 13 characters, past the masks
+  - E03 G2 showed the full role board for 2 s in the middle of day 1
+- **Method**: 13 games to develop on; then the other 22, one after another, as unseen tests: boundaries read off the frames
+  to 0.25 s and roles by eye first, only then one run of the detector and the role reader, then a look at everything that
+  sticks out of the masks. On that first run the roles were right in all 22 and the phases in 20: E02 G1's card viewing was
+  missed (a player introduced in front of a red picture counted as a night before it) and E09 G1's unlit night ended 9 s
+  late. E04 G3 had notes past the mask, which is why their reach is measured now. With those fixed all 35 S24 games are
+  right, and all 39 older ones with ground truth
+- **Then a witness of its own, the sound** (below), to check that ground truth: it agrees with every marked night of the 61
+  games it was asked about, and found one that nobody had: S23E28 G3's last (1:10:17-1:12:20, eye masks on behind a split
+  screen that had been up since 1:06:28, no red light, the dawn picture only in the small panels). The detector uses it since
+- **Three more unseen tests at the end**: S23E28 G1 and S23E29 G1/G2, of which only the first night had been marked, were
+  downloaded again and read by eye before the detector ran. Card viewings, nights and roles were right at the first run but
+  for one end: S23E28 G1's last night was 5 s too long (the red dress below; fixed)
+- **Another studio** (the junior tournament 京城小师赛, 261221 G2: purple set and sidebar, yellow notes, no red light, no
+  studio pictures, no card viewing on screen): all 12 roles and sides right, three of them new to ROLE_NAMES (撒加, a wolf
+  by its ribbon, 史昂, 童虎; added since), masks in place, no false night. But no night is found there at all, so the
+  masks stay on throughout; its nights only show in the players' eye masks and the missing sidebar
+- **Masks over whole games**: one look every 8 s (S24, S23E38/E39) or 16 s of 55 whole games of S22-S24, all 35 of S24 among
+  them, 17,858 in all: no line of the notes sticks out of a mask (the measure's one alarm was a golden cooking pot). The
+  longest, 13 characters on S24E04 G3's right side, ends at 0.687 of the width, its mask at 0.682. Up to S21E04 the notes
+  are smaller and white, which the measure doesn't see; on frames they end well inside
+- **If the light changes again**: with the red light taken out of the scan altogether, the 11 split-screen games on disk
+  still give every card viewing and first night (ending at the first sidebar, 30-62 s late) and, by sound alone, all 24
+  later nights: 17 to within 12 s, three to within 47 s, and two pairs merged over the half-minute day between them. With
+  only the first night's light taken out all nights come out, that one 2-7 s longer (47 s in one game)
+- Nothing season-specific is stored: the sidebar, the studio screen's pictures and the ribbon colours are learned from each
+  video, so a new skin (E08's was up for one evening) needs no change
+
+### Night Phase Detection (analyze_night.py, broadcast.py, sound.py)
+Rewritten 2026-12-31 (above). What tells a night: red light on the floor, no player sidebar, the studio screen, which
+reads 天黑请闭眼 at every nightfall and 天亮请睁眼 at every dawn (since S23E26), and the commentators' voices. Half of a night
+is shown from other cameras, so the light alone gives pieces of it.
+- **Scan** (`scan_video` -> `Scan(t, red, motion, thumbs, strips)`): every 2 s the corners' redness, the thumbnail change
+  over the next 0.25 s (for the seat tour), a 32x18 colour thumbnail and the two role columns at 90 px height
+  (`role_strip`). 3 threads, each with its own capture; `--workers 1` for one
+- **Redness** (`_frame_redness`): R / (max(G, B) + 1) of the mean colour of a bottom corner (x 2-12 % / 88-98 %, y 88-93 %),
+  the larger of the two. Night 2.4-4.0, day 0.8-1.6, purple light included (against R/G: the blue in it counts). A burst
+  starts at RED_THRESH 2.0 and lasts while >= KEEP_THRESH 1.7 (`find_red_clusters`)
+- **Did the light change, or the camera?** (`red_bursts`) A burst is `lit` / `dark` when its light was seen to come on / go
+  off over a shot the camera stayed on: no camera cut within two samples, redness < OFF_THRESH 1.5 outside, and the whole
+  lower half of the picture changed with it (`_glow`, GLOW_STEP 0.10; 0.11-0.6 at 118 real changes, <= 0.08 when somebody
+  steps out of a red pillar's way). Cuts are told by structure, not brightness (`camera_cuts`: correlation of the grey
+  thumbnails below the studio screen < 0.62; 0.69-0.98 at 100 changes of the light, which change every pixel, mostly < 0.5
+  at cuts). Bursts under MIN_BURST 6 s that are neither are dropped: a costume, a can. An interruption of up to MAX_BLINK 7 s
+  (somebody in front of the corner) doesn't end a burst, a change of the light does. Once the light was seen to go off over
+  a shot, a few seconds of red while the camera stays on it aren't the light, unless it is seen to come on again: a red dress
+  walking past the corners had made S23E28 G1's last night 5 s too long
+- **Joining** (`same_night`): two bursts belong to one night unless a day is in evidence between them: the sidebar shows
+  (`_day_between`), the dawn picture shows after the first or the nightfall picture at the second, or, for a gap of
+  MIN_DAY 16 s and more, the light was seen to go off or to come on. Longest gap 180 s, 300 s where the studio screen is
+  known (the wolves' discussion keeps the camera away for 152 s in S23E26 G3). That replaces the old rules about cuts, tint and
+  gap lengths, and decides the short days after self-destructs (24-34 s) that each of them had needed an exception for.
+  `_is_night`: at least MIN_PHASE_DURATION 15 s (S23E28 G1's game ends 22 s into its last night, all others last 39 s and
+  more; red bursts by day last up to 10 s, one 28 s) and a change of the light (none of those had one), a studio picture or
+  three bursts to show for it
+- **Player sidebar** (`broadcast.sidebar_presence`): its ribbons are the same pixels in every sample that shows it while
+  the studio behind changes, so the steadiest pixels of the role columns give its picture, the samples matching that refine
+  it, and a sample shows the sidebar when 60 % of those pixels match (seen: nearly all or none). One OCR reading confirms
+  that it is a sidebar. If nothing can be learned every question goes to OCR (`_Evidence`). Red bursts with the sidebar up
+  are dropped
+- **Studio screen** (`broadcast.PhaseScreens`): OCR looks for each picture at up to three changes of the light, then its
+  thumbnail finds all other showings, each read once more. Samples of one showing are up to SCREEN_GAP 10 s apart: the
+  camera cuts to a player and back. Older broadcasts have none (known after 3-12 readings)
+- **Unlit nights** (`unlit_nights`): a nightfall picture no known night accounts for starts one, up to the next dawn picture
+  or the sidebar's return (at most 600 s). Not right after a night: S24E08 G3 played the wrong picture at a dawn
+- **Sound** (`sound.py`, `heard_nights`, `_add_heard`): by day the players talk, at night their microphones are closed and
+  the commentators do, over music. ffmpeg decodes the sound during the scan (4 s per game, 8 kHz mono; without ffmpeg or a
+  sound track there is no such evidence), and a linear classifier on the levels of 20 bands over 4 s (mean, spread, quiet
+  moments) learns the difference from the game's own nights and sidebar days. Tried on minutes it hasn't heard it gets 90-100 %
+  of the night right and 96-100 % of the day (MIN_RIGHT 0.7, or it isn't used). It hears the commentators, not the night, so
+  the picture has the last word: a night is added only where they are heard for HEARD_MIN 40 s and more without the sidebar
+  and not over a card viewing, the final role board (`first_board`) or a break's picture (`off_game`: what fills 20 s and more of
+  the time before the game and shows in none of its nights and days, i.e. their set, title cards). Next to a known
+  night (< MIN_DAY) it extends that one. Tested on 61 games: nothing added but S23E28 G3's missed night; any one later night
+  hidden from the detector is found again, 145 of 145 (start -7..+3 s, end -2..+10 s in 90 % of them), and from the first
+  night alone 142 of 142 later ones
+- **Boundaries**: `refine_boundaries` finds the change of the light at 0.25 s on exact frames; ENTRY_BUFFER 2 s before,
+  EXIT_BUFFER 1 s after. Where the light changed while the camera was elsewhere (`lit` / `dark` false) the night starts or
+  ends at the studio's picture instead (`_reach_screens`, up to 60 s away): the close-ups between carry the players' roles
+- **First nights** (`_link_first_nights`, CARD_NIGHT_LINK 90): the night after a card viewing starts exactly where that
+  ends (user request 2026-10-25: "the 看牌 phase can also be used to correct the beginning and the end of the first
+  night"). Red light before the first card viewing's end, or inside one, is ignored (`_mute_cards`: the red tablecloth in a
+  tour's close-ups started S22 first nights 10-40 s early). If no night starts within 90 s it was missed and is inserted:
+  - **covered by the commentators** (`_covered_night_end`): hidden-roles broadcasts cut back to the set shown before the
+    tour (S22E47 G2/G3, S22E48 G1, S23E24, S23E25 G3, S23E29 G3). It must return within COVER_WITHIN 30 s and stay for
+    COVER_MIN 30 s (mean thumbnail difference < COVER_SAME 20, gaps < 12 s); the night ends when it leaves, or when the
+    table it cuts back to loses its red light
+  - otherwise it runs to the first sidebar (S22E48 G2: no red light and no studio picture, ends ~35 s late, never early)
+- **Early role boards** (`broadcast.early_boards`, metadata `board_phases`): the full-screen board of all roles belongs to
+  the end of the game. Its thumbnail is learned there; a picture like it earlier in the game, for up to 30 s in all, is
+  read once (`role_board_visible`) and its fades are found at 0.1 s, with 1 s of cover around. The viewer covers the whole
+  picture then
+- **Fast scan**: decoding is most of the work, and every second frame of YouTube's H.264 is one no other frame refers to.
+  FFmpeg leaves those out with `avdiscard;nonref`, which OpenCV hands on from OPENCV_FFMPEG_CAPTURE_OPTIONS (set only while
+  the scan opens its captures): 40 % less CPU. A sample is then up to 3 frames late. GOTCHA: OpenCV doesn't count the frames
+  left out, so CAP_PROP_POS_FRAMES is wrong on such a capture and a seek lands up to a few seconds late; the scan goes by
+  CAP_PROP_POS_MSEC and seeks with a lead (SEEK_LEADS), and everything that needs an exact frame opens its own ordinary
+  capture. On Windows FFmpeg may keep the environment it was loaded in, so the variable is set after a first capture;
+  should it not arrive there, all frames are decoded, with the same results (not tried on Windows yet). Against a scan of
+  every frame (28 games, 60,415 samples): 38 / 22 / 107 samples change sides of 2.0 / 1.7 / 1.5, 125 cut verdicts, 83 of the
+  sidebar and 183 motions over 12 differ; nights and card viewings are the same
+- `analyze_phases(path, scan=..., levels=...)` reuses saved `scan_video()` / `listen()` results, to work on the rest without
+  the scan. Threaded and sequential scans give the same result (`benchmark.py --sequential`)
+- **Performance** (2026-12-31, `benchmarks/benchmark_hardware.py` on this Mac mini: Apple M4, 4 performance + 6 efficiency
+  cores, 16 GB): a whole analysis takes 0.7-2.3 min for games of 39 min to 2 h 28 (1.7-4.1 before the rewrite): decoding
+  0.7-0.9 min per hour of video, 5.4-8.3 cores busy on average, peak 2.8-3.4 GB (main process + OCR child). Two at once take
+  2.2 and 2.3 min against 1.1 and 1.7 alone, ~20% more throughput, 5.4 GB together. Efficiency cores only (`taskpolicy -c
+  background`): 3.5 min instead of 1.1. The roles take 18-34 s alongside, listening 4 s. Decoding on the GPU through
+  VideoToolbox was slower (the way back to the CPU). macOS's mediaanalysisd held 1-2 cores all the time. The README's
+  Requirements section quotes these numbers; measure again after changes that move them. Downloads: the throttling note
+  under Key Commands
 
 ### Card Viewing (看牌) Detection (analyze_cards.py, since 2026-10-25)
-- What it is: after the pre-game (commentators, player introductions) the director tours the twelve
-  seats in order (1 -> 12 or 12 -> 1) while each player checks their role card, then cuts to the
-  table wide shot as night 1 falls. Same in S21, S22 and S23 up to E27, open and hidden-roles
-  broadcasts alike; 35-55 s; nothing on screen labels it. From S23E28 on the broadcast shows a split
-  screen instead (see "Split screen" below). A broadcast can deal twice before day 1 (re-deal):
-  EC-1bimFjo4 (S21E05 G2, 6:48 and 15:06), pZ0vo8VRDkA (S23E24 G3, 7:28 and 13:47), QNxo5hmWLN0
-  (S23E24 G2, 6:27 and 16:39 -- the first attempt was abandoned at dawn, commentators in between)
-- **Signal: camera motion.** The commentators, the introductions and the night table shot hold still;
-  the tour is seat close-ups joined by fast pans. Corner redness can't separate it from the night
-  (the tablecloth behind seats 10-12 is red). The S23 night graphic, birthday celebrations, day-time
-  camera drifts etc. move too, but slowly (pans 1-25% vs 24-63% for tours)
-- **Coarse** (`coarse_cores`, from the night scan's `motions`): runs of 2 s samples with motion >=
-  CARD_COARSE (12), gaps <= CARD_BRIDGE (12 s, a held close-up), >= CARD_MIN_CORE (16 s), starting
-  before CARD_SEARCH_END (45 min). Until 2026-10-27 that limit held only until the first run started,
-  so a game with no tour had candidates fine-scanned all through it (up to CARD_MAX_SCANS, e.g. S23E28
-  G1 at 1:26:06); the three S23E28 analyses each spent ~1 min on that
-- **Fine** (`fine_scan` around each core +-60 s, widened once if the run reaches the window edge):
-  samples every 0.5 s, each with a pair 0.25 s later (32x18 grey thumbs): `motion` (change over
-  0.25 s), `change` (over 0.5 s; > CARD_CUT 25 = a cut or a pan step), corner redness, thumbs.
-  `shots_from` splits at every change; `grow_tour` grows the core over short shots until a shot >=
-  CARD_LONG_SHOT (15 s) on each side, reports cut midpoints (shot start - 0.25 s). A shot only counts
-  as inside the core if it overlaps it by > 1 s (the core's first coarse sample often straddles the
-  cut from the commentators, which once grew a tour back over 3 minutes of them)
-- **Night table shot trimming** (`_night_shot`): hidden-roles broadcasts show the night's table for
-  only 5-10 s before the commentators, short enough to pass for one more close-up. It is (1) the first
-  still shot after the core in which the red light comes on (first sample R/G < 1.8, later >= 2.5;
-  "still" allows a moving sample or two, since the light switching on is itself a big change), or (2)
-  when the long shot after the run looks like the long shot before it (same commentators' set, mean
-  thumbnail difference < SAME_SET 15) the last still red shot starting within 15 s of that return.
-  (1) is not searched inside the core: close-ups settling on the red tablecloth after a pan look the same
-- **Accept** (`is_tour`): length 25-80 s and pans >= 30% and moving >= 30%; a slower tour (S21 holds
-  each seat longer: F2J0QK_3gUo pans 24%) also passes at >= 15% / 20% when the red light comes on within
-  CARD_RED_WITHIN (30 s) of its end. No tour is in daytime: a candidate with the player sidebar up
-  3 s / 33 s before it (`_day_before`, 1-2 OCR checks) is rejected, which matters because the night
-  search ignores all red light before the first tour (a false tour on day 1 would erase night 1).
-  The first accepted tour is 看牌; later candidates are only a re-deal: within CARD_REDEAL_WITHIN
-  (15 min) and before the first day, where the search stops. At most CARD_MAX_SCANS (6) fine scans
-- **Split screen** (`find_grid`, user report 2026-10-27: "S23E28 didn't have 看牌 phases"): the three
-  S23E28 games (and S23E29's) show no tour; after the commentators they cut to a 2x2 grid of four fixed table
-  cameras, three seats each, for 21-24 s while all twelve players check their cards at once, then to
-  the night table (天黑请闭眼 over the grid's last 0.5 s). Nothing moves, so no coarse core covered it.
-  `find_card_phases` searches for it only when no tour is accepted, so tour games behave as before
-  - Coarse (`centre_lines`, on the scan's 32x18 colour thumbnails): the grid's seams lie exactly on
-    the frame's centre lines, which are thumbnail block edges (60 px at 1080p, 40 at 720p). Across the
-    horizontal one (top quadrants end on white tables, bottom ones start on dark walls) the card grids
-    score 2.4-6.8 (contrast across it over the lines beside it, the weaker half); other pictures
-    mostly < 1, single samples up to 4.2. The vertical one is weak at that scale (both top quadrants
-    are dark there). Runs >= GRID_COARSE (1.6) lasting >= GRID_MIN_CORE (10 s), one sample may miss
-    (`coarse_cores` on this score). At 1.6 only the three S23E28 grids pass the red-light rules below
-    across 34 cached games; at 1.4 four look-alikes would also need the seam check. With the cover rule
-    (2026-10-28, 37 scans): the six S23E28/E29 grids, plus one run in a game without its video
-    (JKWot0-n6Hc 31:12, see "The night after it")
-  - Verify (`grid_seams`, 3 full frames at 25/50/75% of the run, 2 must pass): each of the four half
-    seams' median step across the centre line over the median step 3-8 px beside it; the weakest >=
-    GRID_SEAM (3.0). Card grids 3.7-23 per frame (pixel-exact seams, no border), single pictures < 1,
-    three-panel layouts (one seam missing: S22E47 G1 9:28, S23E28 G1 night 1) <= 2.8
-  - Night shows use 2x2 grids too (the wolves: S21 F2J0QK_3gUo 12:22 and 29:46, S22 d3jNiPSqMuI
-    26:20), and they pass the seam check. So the search stops at the first run after red light held
-    >= GRID_NIGHT_RUN (6 s) (`night_before`: nothing before the card viewing is night; the S23 games
-    have no such red before it, S21/S22 pre-games had some, where the search would simply stop: a
-    missed card viewing, never a false one); it also rejects daytime (`_day_before`) and needs the
-    night to follow (next point). Only the first grid is taken: no re-deal has been seen in this
-    format, and a later grid may be the wolves'
-  - The night after it: red light within CARD_RED_WITHIN (`red_after`), or, when there is none, the
-    commentators covering it (user report 2026-10-28: "the hidden role game S23E29G3 does not have card
-    viewing phase detected"). That hidden-roles broadcast cuts from the grid (7:16-7:41) straight back
-    to the commentators until dawn at 11:57, with no red table anywhere in night 1, so `red_after`
-    dropped the grid silently. The cover is `_cover_span`, the test `_covered_night_end` uses for the
-    first night after a hidden-roles tour (the set shown 10-2 s before the grid returns within
-    COVER_WITHIN and stays COVER_MIN; G3: back after 2 s, stays 254 s). A covered grid also needs the
-    player sidebar within GRID_DAY_WITHIN (120 s) of the commentators leaving, checked every
-    GRID_DAY_STEP (30 s), because day 1 begins there: in all seven covered first nights (S22E47 G2/G3,
-    S22E48 G1, S23E24 G2/G3, S23E25 G3, S23E29 G3) it showed 25-50 s after the cover's last sample.
-    A pre-game grid between two commentator shots would be followed by the card viewing instead
-    (rejected, and the search goes on). 1-4 extra OCR checks, only in this branch. Known limit: a
-    hidden-roles broadcast has no red light to stop the search, so if its card grid were missed a later
-    grid between commentator shots could be taken (no such grid in the 34 cached games; the only
-    covered look-alike run before any red light, JKWot0-n6Hc 31:12, deleted, is in a game with a tour)
-  - Edges (`_grid_edge`): outward from the run's first/last sample at REFINE_STEP until a frame
-    scores < GRID_EDGE_SEAM (1.5); the cut is the middle of that step. Lower than GRID_SEAM because
-    the grid dims with the studio at nightfall (S23E28 G1: 2.75-3.8 for the last 1.2 s, which a 3.0
-    edge cut short). Checked 2026-10-27: the grid search alone (no tour search first) on all 31 cached
-    games with video finds exactly the three S23E28 grids, each within 0.4 s of the cuts on the frames;
-    2026-10-28, with the cover rule, on 34: exactly the six S23E28/E29 grids (E29's on the cuts seen in
-    0.25 s seam steps), only G3 through the cover
-- **Ground truth** (28 games, every tour checked on frames: the shot before is the commentators, the
-  first/last tour shot a player close-up, the shot after the table; research features + simulation
-  in the session scratchpad): S21 -ESYZWvQMH4 7:35-8:18, 65R0r19JyYk 11:44-12:27, EC-1bimFjo4
-  6:48-7:26 + 15:06-15:44, F2J0QK_3gUo 9:35-10:22, ieLaR4NBPz4 10:28-11:10, Jnf_dLaVNMU 10:54-11:42,
-  WkVPdddUiio 5:24-6:05, Xk65eicHSyw 15:55-16:40 (starts ~2.5 s early: a failed green-screen key split
-  the commentators' shot), ZusP81Ycn-U 6:38-7:27; S22 d3jNiPSqMuI 7:06-7:42, iDD3JgXWA-0 8:29-9:09,
-  7SG4f3ZpZP0 8:48-9:26, Im5713oy3b4 8:00-8:36, 9Yij3uRUp1M 7:50-8:44, Dv0dRH80XGo 6:40-7:21,
-  zHCN-nyQ9jA 6:43-7:26, 02bLRRi6RZk 5:49-6:30, zla5T_T4UKQ 6:15-6:54; S23 xNDz6SStaLo 8:37-9:17,
-  QNxo5hmWLN0 6:27-7:03 + 16:39-17:20, pZ0vo8VRDkA 7:28-8:05 + 13:47-14:23, bzsBWNpIwpo 10:24-11:10,
-  fgw-4eUV0JE 5:45-6:21, HpIM5xTU-t8 6:17-6:56, X5J6PIMh368 6:28-7:07, 3oifxz_xLr4 6:37-7:15,
-  40RdPP2AuMs 7:14-7:52, CBZfebaxD0E 7:30-8:07; split screens (S23E28, 2026-10-27) 40WQgtMozXM
-  10:15-10:39, VP2EVqrsWOE 7:49-8:11, 8myFCIe-Yeo 4:51-5:14 (their first nights, in FIRST_NIGHT_GT, end
-  14:50 / 12:48 / 9:29; before the fix night 1 started on the red light, 10:40 / 8:09 / 5:15, G2's 2 s
-  inside the grid); S23E29 (2026-10-28) fKAPQrNC8nA 9:12-9:33, HYxFL5DLI8Y 7:10-7:33, fMxD6khxj2Q
-  7:16-7:41 (hidden roles; first nights end 13:13 / 11:50 on the red light, 11:57 where the commentators
-  cut back to the table). 31/31 tours found, 0 false tours. Final tour run: every end within 0.25 s of the marked second, every start too except Xk65eicHSyw (2.75 s early); the 8 look-alikes that reached a fine scan (pre-game in ZusP81Ycn-U, bzsBWNpIwpo and Jnf_dLaVNMU; inside night 1 and after dawn in CBZfebaxD0E) scored pans 0-20% / moving 2-25%, the tours 24-63% / 34-62% and 36-54 s
+Before the first night every player checks their role card. Until S23E27 the director toured the twelve seats for it, 35-55 s
+of close-ups joined by fast pans; since S23E28 (user report 2026-10-27) four fixed cameras show them all at once in a 2x2
+split screen. Either way the night falls as it ends. A broadcast can deal twice (a game broken off before day 1): S21E05
+G2, S23E24 G2/G3, S24E08 G2, S24E09 G3.
+- **Split screen first** (`find_grids`): it costs nothing to look for, no older broadcast shows one before its first night,
+  and the tour search would fine-scan the player introductions of every S24 game. Only when there is none, or when no red
+  light follows it and a tour comes before it (the wolves' split screen in S22E48 G2's unlit night), the tours count
+  - Coarse (`centre_lines`, on the scan's thumbnails): the seams lie on the frame's centre lines, which are thumbnail block
+    edges. Contrast across the horizontal one over the lines beside it >= GRID_COARSE 1.6 (card grids 2.4-6.8)
+  - Verify (`grid_seams`, 3 full frames, 2 must pass): the weakest of the four half seams >= GRID_SEAM 3.0 (card grids >=
+    3.7, single pictures < 1, three-panel layouts <= 2.8). A seam may lie up to GRID_SEAM_SHIFT 4 px off the centre and
+    spread over two pixels, its halves within 1 px of each other (S24E11: 2-3 px)
+  - Night shows use 2x2 grids too (the wolves), so a grid counts only before any night: skipped when red light came on for
+    GRID_NIGHT_RED 20 s of the last 180 (22 s or more before each of 41 wolves' grids, at most 12 before a card viewing),
+    and the search stops after 60 s of red light in all. Not in daytime (`_day_before`), and a night has to follow: red light
+    within 30 s (6 s for a grid shorter than 10 s: S24E01 G1's 4 s), or the commentators covering it and then the sidebar
+    within 120 s (S23E29 G3; user report 2026-10-28). Only when no grid has either, the first one that the day's sidebar
+    follows after 150-600 s counts too: a first night left unlit (S22E48 G2 had one, no split-screen game so far; tested by
+    taking the light out of the scans)
+  - After a re-deal the same four cameras return (GRID_SAME 25) without the sidebar in between
+  - Edges (`_grid_edge`): outward at 0.25 s until a frame scores < 1.5; the grid dims with the studio at nightfall
+- **Seat tour** (`find_tours`): the commentators, introductions and the night's table hold still, the tour keeps moving. The
+  corner light can't tell it from the night (red tablecloth behind seats 10-12)
+  - Coarse (`coarse_cores` on the scan's `motion`): runs of samples >= 12, gaps <= 12 s, >= 16 s long, starting in the first
+    45 min
+  - Fine (`fine_scan`, 0.5 s steps in +-60 s): split into shots, grown over shots < 15 s to the long still shot on each side
+    (`grow_tour`), minus the table shot that hidden-roles broadcasts show for 5-10 s at nightfall (`_night_shot`)
+  - Accept (`is_tour`): 25-80 s with pans >= 30 % and moving >= 30 %; a slower one (S21) at 15 % / 20 % when the red light
+    follows within 30 s. Never in daytime: a false tour on day 1 would erase night 1, since red light before it is ignored.
+    A later tour counts only as a re-deal, within 15 min and before the first day. At most 6 fine scans
+- All 79 card viewings of the ground truth are found, none falsely, their ends within 0.5 s
 
-### Name Mask Detection (analyze_names.py)
-- Uses PaddleOCR **PP-OCRv6 medium** det+rec (paddleocr 3.7.0) to find Chinese role names (狼人,
-  预言家, 女巫, etc.). Chosen 2026-10 by benchmark on 72 verified vertical role labels + 18 未知
-  labels: v6 medium 69/72, v5 server (previous) 68/72, v5 mobile 59/72, all zero false roles. Speed
-  is NOT the reason: on this CPU (10 cores, no CUDA) v6 medium and v5 server both take ~7-8s per
-  frame for the two 1080p edge crops and ~3s per sidebar-strip check (an earlier "4x faster" figure
-  was measured under heavy background load and was wrong). cpu_threads has no effect;
-  text_det_limit_side_len 736/640 gives no speed-up (640 scored 71/72 but on one benchmark only).
-  Apple Vision cannot read the vertical labels (0/72). Model names live in OCR_DET_MODEL /
-  OCR_REC_MODEL; _ensure_models downloads them into processing/models/ on first use
-- Left + right edge crops are OCR'd in a **single batched `predict()` call** per frame
-- Sets `PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK` at import (offline-safe, faster init)
-- **Local models**: weights stored in `processing/models/` (self-contained, no global cache dependency). The first-run
-  setup runs under a file lock and publishes each model by rename: the main process and the OCR subprocess can get
-  there together, and their rmtree/copytree collided (on Windows one of the two failed in 4 of 4 rounds, once leaving a
-  model with a file missing; 12 of 12 succeed now)
-- **No aux models**: doc orientation, unwarping, textline orientation disabled (designed for scanned docs, hurt video frame detection)
-- **Device fallback**: uses CUDA GPU if available, falls back to CPU (PaddlePaddle has no Apple MPS support)
-- **Sidebar probes first** (probe_sidebar): OCR at 15/25/35/50/65/80/90% of the video. They decide
-  hidden-roles broadcasts (>= 2 probes showing >= 2 未知) and pick the role-scan window: it starts
-  60s before the first probe showing >= 4 role labels (games reach the sidebar at different times —
-  S23E24G2 showed an intermission screen through the old fixed 1100-1400s window), falling back to
-  1100s. The window is 300s at 10s intervals; extended scans cover the next 600s at 30s
-- **Extended scan**: if one side is missing after the primary window, extends over the next 600s at 30s intervals
-- **Lazy generator**: `sample_frames` yields frames on demand, stops reading when enough names found (typically ~4 frames instead of 30)
-- **Exact-match only** (`text.strip() == role`): the role column shows the bare role name, while
-  players' public notes ("没平民", "跳狼人") and the watermark contain role words too. Substring
-  matching let notes widen masks into the notes column (S22 right masks came out 0.785 instead of
-  ~0.862; some left masks 0.19 instead of 0.14). Notes are public claims, not spoilers
-- **Vertical boxes only** (`item["vert"]`, pixel h > w, set in ocr_items_in_frame): the sidebar's
-  role labels are the only vertical role text; notes, name tags, the config line and the watermark
-  are horizontal. A horizontal exact match does occur: the 0.30 edge crop cuts the bottom-left
-  "配置: 机械狼通灵师" / "假面舞会" config line to a bare "机械狼" / "假面" (S22 and S23E26 G2-G4).
-  Before the filter that one box added a phantom seat-7 row on the left AND stretched the
-  percentile role column over the note column, where "验7平民" then snapped to 平民 and outvoted
-  the real 通灵师 at seat 3. _recover_misread_roles also only snaps vertical boxes, measures the
-  column by median center/width, and tags its boxes `recovered` so they vote at half weight in
-  _cluster_rows (a snapped label never outvotes an exactly read one). build_role_map drops any
-  row whose inferred seat falls outside the side's six seats (1-6 left, 7-12 right)
-- Outer edge from **10th/90th percentile** role-box x-edges (a stray box can't widen it)
-- **Masks cover the role column PLUS the note column**: inner edge extends NOTE_EXTEND (0.17 of
-  frame width) past the role toward center, clamped (left <=0.32, right >=0.68) so it never reaches
-  the stage. The director types a running opinion next to each role that gives it away as much as
-  the name. Fixed extension, not measured (measuring tripped over centered banners: title, config
-  line, news ticker). It was 0.12 until 2026-10-25: a full note line ("觉得3-5-8-9有身份" in S22,
-  "11不是女巫就是混子" in S23) reaches ~0.131 past the ribbon, so its last character showed, and the
-  user had widened S22E47 G1's masks by hand to exactly 0.172 on both sides. DEFAULT_MASKS (no labels
-  read) cover 0.05-0.30 / 0.70-0.95 for the same reason
-- **Role map** (build_role_map): role_map = {left:[...], right:[...]}, each player
-  {number, role, y0, y1} -- seat ID only, NO names (OCR of the stylized name tags was unreliable;
-  the user wants seat numbers only). Rows cluster role boxes by y (_cluster_rows, which also keeps
-  the median label box ty0..ty1 per row). The role string is only a menu label (the viewer reveals
-  real pixels)
-- **Reveal band = the row's own label box ± BAND_PAD (0.035), kept ≥ BAND_GUARD (0.013) inside the
-  midpoints to the neighbouring rows.** Each role_map entry stores `label: [ty0, ty1]` (median
-  label box) and `span: [mu, md]` (midpoints, from _bands_from_centers, also used to attach seat
-  badges) plus a precomputed y0/y1; **the viewer recomputes the band from label/span with its own
-  BAND_PAD / BAND_GUARD (player.js, same values), so retuning is a JS edit with no re-scan** (older
-  metadata without label/span falls back to y0/y1). Bands used to run midpoint to midpoint; S22
-  ribbons end within ~0.005 of the midpoint and the next starts ~0.005 past it, so a midpoint
-  boundary showed the neighbour's ribbon tip, whose colour gives the faction away (user report
-  2026-10-15). The first fix used 0.02/0.02 and read as too narrow; 0.035/0.013 opens yc ± 0.067
-  on a 2-character row (ribbon ± ~0.075) with 6-10px to the neighbour's ribbon. Rows closer than
-  0.03 fall back to the guarded midpoints. Reveal keys are side:seat
-- `processing/update_role_maps.py [ID...]` re-scans only the sidebar roles (~2 min/video) and
-  rewrites role_map / hidden_roles (and name_masks when never hand-edited) -- use it after role-map
-  changes instead of ↻ re-analyze, which also replaces manual night/mask edits
-- **Seat numbers are inferred from row position** (_infer_seats): seats run 1-6 top-to-bottom on
-  the left and 7-12 on the right at a fixed pitch, so every anchored row (a seat badge OCR did
-  read, outward of the role column) votes seat = anchor + round(dy / pitch) for every row; majority
-  wins, so one misread badge can't shift the others and a row whose badge wasn't read still gets
-  its seat. No anchor on a side -> standard layout geometry (SEAT_BASE / SEAT_ROW_SPACING /
-  SEAT_FIRST_ROW_Y)
-- **Misread role labels are recovered** (_recover_misread_roles + _snap_role): any short CJK box
-  centered in the role column that isn't an exact role is a misread label (notes sit inward,
-  badges outward), snapped by containment or edit distance 1 (械狼->机械狼, 狼人学->狼人,
-  自神->白神). 未知 never snaps. Without this a misread row vanished from the role map
-- **Role list** (ROLE_NAMES): S23 configurations added 2026-10-18 after a sweep of untested
-  boards -- 诡术之境 (诡术师, wolf-side; 魔术师, 定序王子, 狼术师 were known), 青丘夜影 (白泽 god, 九尾
-  wolf-side, labelled "九尾"), 盗宝大师 (盗宝大师 shows a RED ribbon, i.e. wolf-side in this board;
-  摄梦人, 蒙面人, 狼王), 假面舞会 S23 (假面 red). When a game shows '?' seats or a wrong name, add the
-  role here; the sweep found two real roles one edit away from known ones (诡术师/狼术师,
-  白泽/白痴) that edit-distance snapping silently renamed before the consistency rule below
-- **Consistently read unknown labels are kept as read** (_recover_misread_roles,
-  CONSISTENT_LABEL_FRAMES=3): a role-column label that OCR returns identically in >= 3 frames is
-  a real label, so it becomes the role name even if ROLE_NAMES does not know it (九尾 before it was
-  added) and it is never bent to a known name by edit distance ("edit" in _snap_role_kind);
-  containment and the 机械 prefix still apply, and a one-off misread still snaps. A consistent
-  misread of a KNOWN name is handled by ROLE_ALIASES ("alias" kind, checked right after exact):
-  自神 -> 白神, which the S22 ribbon font produces in every frame (the first re-scan with the rule
-  labelled three S22 seats 自神). Add to that table when a re-scan prints "Labels kept as read"
-  for something that is not a real role
-- **Annotated labels** (COMPOUND_ROLE_PREFIXES, checked first in _snap_role): the broadcast labels a
-  机械狼 that copied a role with the copied role instead of its own name ("机械通灵" on S23E27 G3
-  seat 2, a taller 4-character ribbon; "机械预言", "机械女巫" presumably). Any label starting with
-  机械 maps to 机械狼: the panel names the wolf, whatever it learned, and the wolf team includes it
-- **Faction from ribbon colour** (`_ribbon_colour` in ocr_items_in_frame, medians per row in
-  _cluster_rows, `faction: "wolf" | "good" | ""` per role_map entry): the broadcast paints wolf
-  ribbons red and everyone else green (S23) or cream (S22 villagers). The measured box is the
-  label box **narrowed 15% per side and grown 25% vertically** (the ribbon core); the fractions
-  of red-hued and green-hued saturated pixels (S>60, V>35) are counted; wolf = red >=
-  RIBBON_RED_MIN (0.2) and red > green. Measured with that box on four S22/S23 games: wolves red
-  0.43-0.69 (green <= 0.02), every good-side ribbon red <= 0.01. The first version grew the box
-  30% SIDEWAYS and caught the red vote/badge markers beside a ribbon early in a game; on cream
-  S22 villagers no green outvotes them, so two 平民 of S22E41 G2 came out "wolf" (user report
-  2026-10-19). The viewer's `_isWolf(player)` is faction == "wolf" OR the name contains 狼: colour
-  only ever adds wolf-side roles whose names do not say wolf (假面, 盗宝大师, 九尾, 诡术师) and can
-  never demote a named wolf; build_role_map stores faction "wolf" for any role name containing 狼
-  regardless of colour, because S22 recolours a 机械狼's ribbon over the game (cream while it has
-  learned a villager -- "学3机械平民" on S22E41 G3 seat 2 at 20 min -- red once it holds the knife
-  at 40 min), so an early scan can see no red at all
-- **Every seat is in the role map, recognised or not** (build_role_map): seats 1-6 / 7-12 get their
-  band from a 6-row layout fitted by least squares to the rows that were read (_fit_layout:
-  first-row centre + pitch, sanity ranges LAYOUT_PITCH_RANGE / LAYOUT_FIRST_RANGE, constants
-  SEAT_FIRST_ROW_Y / SEAT_ROW_SPACING as fallback). Measured across S21-S23 the rows sit at
-  0.117 + 0.16·i within 0.005, so seat reveal never depends on a label being read; an
-  unrecognised seat keeps role "" and the viewer lists it as 未识别 (last in By role). A video with
-  no labels at all still gets the standard 12-seat map (with default masks)
-- **Hidden-roles broadcasts**: the broadcast shows 未知 instead of a role until it is revealed in-game,
-  so the audience is already blind. _scan_range counts frames with >=2 未知 labels; >=2 such
-  frames -> hidden_roles=True in metadata.json (extended scans skipped; the scan also stops
-  early after 3 such frames with no roles). The viewer then starts with masks/overlay OFF
-  (toggle still works as an override), badges the video in the library, and the role panel
-  shows an explanation instead of rows. Titles don't mark these games; detection is purely from
-  the sidebar labels, confirmed on S23E24 G2/G3 and S23E25 G3
-- **No nights for hidden-roles broadcasts** (analyze.py, user request 2026-10-26: "For hidden role
-  games no night phase is needed at all"): the night detector still runs (its 看牌 tours are kept,
-  and its hidden-roles first nights stay in FIRST_NIGHT_GT), but metadata.json gets
-  `night_phases: []` -- a night there only added markers, the Night chip and, with masks forced on,
-  a blackout and mute over the commentators. `--keep-edits` still keeps nights a user added
-- Raw OCR goes through ocr_items_in_frame (edge_ratio 0.30) -> _roles_from_items;
-  detect_names_in_frame is a thin wrapper. analyze_name_regions_full() returns {name_masks,
-  role_map, hidden_roles} (what analyze.py writes); analyze_name_regions() still returns masks only
+### Roles and Masks (analyze_names.py)
+Rewritten 2026-12-31 for S24 (above). Reads each seat's role from the sidebar, decides its side, and places the masks.
+- **OCR**: PaddleOCR 3.7 with **PP-OCRv6 medium** det + rec (local copies in processing/models/, set up under a file lock on
+  first use; PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK for offline starts; no document models). Chosen 2026-10 on 72 vertical
+  labels: 69 right, v5 server 68, v5 mobile 59, Apple Vision 0. On the M4 the edges of one 1080p frame take ~7 s, whatever
+  the thread count; CUDA is used if present, there is no Apple GPU support
+- **Which frames** (`read_labels`): LOOK_FRAMES 64 frames between 16 % and 94 % of the game; those with the sidebar are
+  found by its pixels (`broadcast.sidebar_presence`), without OCR
+- **One reading for many frames** (`read_role_columns`): the two role columns (ROLE_COLUMNS: x 0.088-0.140 / 0.865-0.917, the
+  same in every season) of TILE_FRAMES 4 frames, side by side in one picture: 2 s per frame instead of 7, and no note, name
+  or badge gets in. Two such tiles, up to four while a seat has no label. Below y 0.95 only the ribbon is kept: the watermark
+  touches seat 12's label. Fewer than 8 seats read this way (another layout): the outer 30 % of whole frames
+  (`read_edges`, slower; tested by forcing it on S21-S24 games: the same roles)
+- **Labels** (`_snap_role_kind`): vertical text only, exact names (ROLE_NAMES); then ROLE_ALIASES (what a season's font makes
+  the OCR read in every frame: S21 艾巫 / 文巫 / 项言家, S22 自神), annotated roles (COMPOUND_ROLE_PREFIXES: 机械双刀 is the
+  机械狼, 盗宝毒师 the 盗宝大师, whatever they learned or stole), containment, and edit distance 1. A label read the same way
+  in 3 frames is kept as it is instead of being bent to a name one character away (诡术师 / 狼术师, 白泽 / 白痴; 九尾 before it
+  was added), except with 4 characters or more (定序王丽 is 定序王子). **When a game shows a role as "Labels kept as read" or a
+  seat as 未识别, add the role to ROLE_NAMES and to WOLF_ROLES or GOOD_ROLES**, or the misreading to ROLE_ALIASES
+- **Side** (`faction` "wolf" / "good" / ""): by name where that tells (`_side_by_name`: 狼 in it, WOLF_ROLES, GOOD_ROLES);
+  only 混血儿, 典狱长 and unknown roles go by the ribbon (`_side_by_ribbon`): the colour histogram of its upper half, the
+  most alike among the same broadcast's ribbons whose names tell. Each of 264 ribbons in 22 games was closest to one of its
+  own side; counting red against green pixels, the rule before, got 13 wrong and every S24 villager
+- **Seats** from the row's height: rows sit at 0.103-0.117 + 0.16 i in every season (`_standard_row`), seat badges count only
+  for rows elsewhere (an ornament read as "9" once moved S24E11 G1's whole left side). Every seat is in the role map: one
+  whose label wasn't read gets its band from the fitted layout (`_fit_layout`) and role ""
+- **Reveal bands**: the row's own label box ± BAND_PAD 0.035, at least BAND_GUARD 0.013 inside the midpoint to the next row,
+  so no tip of a neighbour's ribbon shows, whose colour tells the side (user report 2026-10-15). `label` and `span` are
+  stored and **player.js recomputes the band with its own copy of the two constants**, so tuning is a JS edit
+- **Masks** (`build_masks`): from the role column outward 0.015, inward over the director's notes next to it ("验9查杀"),
+  which give a role away as much as the label. NOTE_EXTEND 0.175 of the width covers lines of 11 characters; the longest line
+  is measured (`_note_reach`: orange letters with a dark outline that stay while the picture behind them changes, between
+  each look and the next three) and the mask follows it to at most 0.32 / 0.68, where the stage begins. Without labels
+  DEFAULT_MASKS. User-made masks: S22E47 G1's were widened by hand to 0.172 in 2026-10, hence that default
+- **Hidden-roles broadcasts** show 未知 until a role comes out in the game: two such frames set `hidden_roles` (titles don't tell).
+  The viewer starts them with masks off and explains the empty panel. analyze.py writes **no nights** for them (user
+  request 2026-10-26: "For hidden role games no night phase is needed at all"); the detector still finds them, and
+  `--keep-edits` keeps nights the user added
+- `processing/update_role_maps.py [ID...]` re-reads only the roles (~0.5 min per game) and leaves nights and hand-made masks
+  alone, unlike ↻
 
-### Pipeline Parallelism (analyze.py)
-- Default: runs night + name detection in **separate processes** (subprocess for name detection)
-  - Night detection runs in main process with threaded scanning
-  - Name detection runs as subprocess (separate GIL, no contention)
-  - Results communicated via temp JSON file; fallback to sequential on failure
-  - Subprocess output captured to a temp log file, tail printed on failure for diagnosis
-  - If night detection raises, the subprocess is killed (no orphans) and temp files removed
-- Revert to sequential: `--sequential`
-- **Benchmarked speedup**: ~1.57x overall (91s → 58s on 62min video)
-- All 9 ground truth videos validated: parallel produces **identical** results to sequential
+### Pipeline (analyze.py)
+- The night half runs in the main process, the role half in a subprocess (its own GIL and OCR), results through a temporary
+  JSON file; a failing subprocess is repeated in the main process, its log printed. If the night half raises, the subprocess is
+  killed. `--sequential` runs one after the other
+- `--keep-edits` keeps edited nights and masks and puts the new detection into `original_*`
 
 ## Web Player Features
 - Custom video controls at z-index 20 (above overlays)
@@ -733,9 +573,9 @@ just want a stricter open-source license" and "Yes then use AGPL-3.0 and push".
   狼美人, 狼术师 of 魔幻对决, 诡术师 of 诡术之境 -- two different roles), **lone** wolves neither meet
   the pack nor are known to it (机械狼, 假面, 盗宝大师, 九尾/九尾狐 of 青丘夜影, a 混血儿 that copied a
   wolf, 隐狼). Clicking a pack wolf reveals/hides the whole pack and never a lone wolf; clicking a
-  lone wolf reveals that seat only. Wolf-side comes from the ribbon colour (faction) and the kind
-  from the role name; an unknown red role is pack if its name contains 狼, else lone (never show
-  more than the player would know). Rules checked on the web 2026-10-18 after the user corrected
+  lone wolf reveals that seat only. Wolf-side is the role map's `faction` (see "Roles and Masks") and
+  the kind comes from the role name; an unknown wolf-side role is pack if its name contains 狼, else
+  lone (never show more than the player would know). Rules checked on the web 2026-10-18 after the user corrected
   a first version that revealed every red ribbon as one team. In By seat mode the paw marker
   (dimmed for lone wolves) and its tooltip appear only on revealed rows (marking wolf seats up
   front gave the game away the moment the panel opened; user report 2026-10-15); By role rows
@@ -790,6 +630,11 @@ just want a stricter open-source license" and "Yes then use AGPL-3.0 and push".
   roles). The status line says "看牌 at m:ss". Masks now show from `min(first night end, first card
   end)` (and never during a night): the card viewing ends as night 1 begins, so a missed first night
   can no longer leave day 1 unmasked
+- **Early role boards** (metadata `board_phases`, since 2026-12-31): while masks are on, `#board-overlay` covers the
+  whole picture for the seconds the broadcast shows every player's role in mid-game (`_updateBoardCover`)
+- **Covers are up before a jump's first picture** (`_coverSeekTarget` on "seeking"): the browser paints that picture
+  before the next timeupdate, so the night overlay, the board cover and the masks used to come up one frame late, and
+  faded in on top. They now go up as the seek starts and fade only on their way out
 - **Edit persistence**: all edits (phase drags, add/remove phases, add/remove/resize
   masks, resets) POST to `/api/metadata` and are written into the video's
   metadata.json; auto-detected values are preserved in `original_night_phases` /
@@ -802,9 +647,9 @@ just want a stricter open-source license" and "Yes then use AGPL-3.0 and push".
 - **Several jobs at once** (since 2026-10-15): every search row has its own Download/Stop button and
   progress bars, and ↻ re-analyze can run on several library rows. The server keeps a job per video
   (one job per video at a time) and a FIFO queue with separate slot limits: `MAX_DOWNLOADS=3`
-  (network-bound) and `MAX_ANALYSES=2` (each analysis keeps 5-8 cores busy and peaks at 3-3.6 GB: 3
-  scan threads + an OCR subprocess; on this 10-core M4 two side by side give only ~25% more throughput
-  than one after the other, see Performance above); override with env `WEREWOLF_MAX_DOWNLOADS` / `WEREWOLF_MAX_ANALYSES` before
+  (network-bound) and `MAX_ANALYSES=2` (each analysis keeps 5-8 cores busy and peaks at 2.8-3.4 GB;
+  on this 10-core M4 two side by side give only ~20% more throughput than one after the other,
+  see Performance above); override with env `WEREWOLF_MAX_DOWNLOADS` / `WEREWOLF_MAX_ANALYSES` before
   `scripts/start.sh`. Phases: download jobs go queued → downloading → waiting → processing → done,
   analyze jobs start at waiting; rows show "queued #n" while a job waits for a slot. The front end
   runs ONE poller (`pollJobs`, 2s) for all jobs and stops it when none is active; a library row
@@ -989,8 +834,8 @@ bottom edge differs by < 24 levels).
 - `player`: regression walk of the core viewer (library grouping, masks and modes, per-seat frames,
   role panel by role/seat with pack-wolf reveal, the 看牌 marker / panel row / jump / no masks or
   overlay during it, night overlay/auto-mute/jumps, mute, edit + reset persistence, fullscreen mask
-  fit, the play icon and progress bar after a game switch, hidden-roles behaviour incl. no nights;
-  57 checks). `bookmarks`: the /api/state contract
+  fit, covers up from a jump's first picture on, the cover of an early role board, the play icon and
+  progress bar after a game switch, hidden-roles behaviour incl. no nights; 62 checks). `bookmarks`: the /api/state contract
   (validation, 403/413, merge, 30 concurrent writers, corrupt file) and the UI (row/info-bar/B-key
   stars, header counts, filter + empty hint, resume save/restore/Start over, periodic and pause
   saves, switch and tab-close saves, watched games, another device, touch, survival of
@@ -1035,7 +880,7 @@ bottom edge differs by < 24 levels).
   (`--fresh`), which assert the 看牌 tour. Game 1 (420 s) opens like a real broadcast: a still studio
   shot (0-50 s), the card-viewing tour of the 12 seats (50-90 s, 1.6 s holds + eased pans) and a cut
   to night 1 (90-160 s); night 2 is 280-330 s. Output: `processing/demo/library/<id>/video.mp4 +
-  info.json` and `catalogue.json` (gitignored)
+  info.json` and `catalogue.json` (gitignored). The games have no sound track, so the sound evidence has nothing to do there
 - `tests/e2e/readme_screenshots.py [NAME ...]` retakes the README screenshots (overview, night,
   mask-roles-mode, reveal-role, reveal-seat, hidden-roles, edit-menu, jobs) on throwaway demo
   servers at 1600x1000, device scale 2, saved 1400 wide, plus phone (390x844, saved 780 wide) and
@@ -1071,7 +916,8 @@ bottom edge differs by < 24 levels).
 - `POST /api/delete` - delete video dir (body: {videoId}); 409 while a job runs for it
 - `POST /api/metadata` - persist edited night_phases/name_masks to metadata.json (body: {videoId, version, night_phases, name_masks}); preserves originals in original_* fields. **Stale saves are refused (409, `stale: true`)**: metadata.json is served with `X-Metadata-Version` (first 16 hex of the content's SHA-1) and `Cache-Control: no-store`, the page sends that version back, and a save made against another version is refused; the page then reloads the current metadata and asks the user to redo the edit. Returns the new `version`. Added 2026-10-25 after a tab that had loaded S22E49 G1 before a production re-analysis saved a mask edit and wrote its stale nights back (the whole nights + masks copy is sent on every save). A missing version is still accepted (scripts, old pages)
 - metadata.json also carries `role_map` (per-player role/number/name/y-band) from analysis, read by the role-reveal panel,
-  and `card_phases` ([{start, end}], the 看牌 tours; two after a re-deal), which /api/metadata leaves alone
+  and `card_phases` ([{start, end}], the card viewings; two after a re-deal) and `board_phases` (role boards shown in
+  mid-game), which /api/metadata leaves alone
 - `GET /<videoId>/*` - serve files from ../videos/
 
 ### Security (server is LAN-exposed: host 0.0.0.0, allowedHosts true)
@@ -1082,129 +928,30 @@ bottom edge differs by < 24 levels).
 - All `spawn()` calls have `error` handlers (missing binaries can't crash the server)
 - Request bodies are capped at 1 MB (413); the server is LAN-exposed and bodies are buffered in memory
 
-## Ground Truth - Night Phase Boundaries
-Not every game has the same number of phases. Use these timestamps (±2s tolerance).
-All 9 videos below plus the 8 S23 videos in the next section pass (benchmark.py GROUND_TRUTH, 2026-10-15: 17/17 OK with the banner-aware merge code, parallel == sequential). 2026-10-25, card-aware pipeline (one parallel run per game; scans cached in the session scratchpad and replayed with `analyze_phases(scan=...)`): GROUND_TRUTH 17/17, CARD_GROUND_TRUTH 28/28 games (31 tours), FIRST_NIGHT_GT 11/11 (S22 + two S23 hidden-roles games), and the night after every tour starts at its end 31/31. Threaded and sequential scans give identical arrays. 2026-10-26 (ratio merge needs a cut): GROUND_TRUTH 19/19 (d3jNiPSqMuI and zla5T_T4UKQ moved there from FIRST_NIGHT_GT with all their nights), FIRST_NIGHT_GT 9/9, CARD_GROUND_TRUTH 28/28; the change alters no other game's merges (checked over all clusters of the 31 cached scans). 2026-10-27 (split-screen card viewing, 45-min limit on tour candidates): CARD_GROUND_TRUTH 31/31 games (34 card viewings: the 31 tours + the three S23E28 split screens), GROUND_TRUTH 19/19, FIRST_NIGHT_GT 12/12 (with the three S23E28 first nights), the night after every card viewing starts at its end 34/34, and the 28 older games' cards and nights are identical to the 2026-10-26 run. 2026-10-28 (a split screen the commentators' cover follows counts, S23E29 G3): CARD_GROUND_TRUTH 34/34 games (with the three S23E29 split screens), GROUND_TRUTH 19/19, FIRST_NIGHT_GT 15/15 (with the three S23E29 first nights, G3's covered by the commentators), night after every card viewing at its end 37/37, and the 31 games of the 2026-10-27 run identical.
-
-### 65R0r19JyYk (S21E03)
-- 12:31 -- 17:05
-- 29:41 -- 33:01
-- 33:31 -- 36:03
-- 58:08 -- 1:00:31
-
-### -ESYZWvQMH4 (S21E02)
-- 8:24 -- 12:23
-- 1:13:08 -- 1:16:19
-- 1:46:05 -- 1:48:25
-- 2:09:12 -- 2:11:06
-- 2:25:16 -- 2:25:56
-
-### EC-1bimFjo4 (S21E05)
-- 7:28 -- 8:24 (interrupted game)
-- 15:49 -- 18:50
-- 28:11 -- 32:38
-- 33:15 -- 36:47
-- 46:24 -- 48:34
-
-### ieLaR4NBPz4
-- 11:12 -- 15:08
-- 34:30 -- 38:48
-- 39:18 -- 42:22
-
-### ZusP81Ycn-U
-- 7:34 -- 11:28
-- 1:22:48 -- 1:27:11
-- 1:27:46 -- 1:30:05
-- 1:44:50 -- (game ends during night, no day boundary)
-
-### Xk65eicHSyw
-- 16:44 -- 21:08
-- 42:10 -- 46:00
-- 1:10:52 -- 1:13:36
-- 1:29:18 -- 1:31:22
-
-### WkVPdddUiio
-- 6:06 -- 9:52
-- 58:10 -- 61:14
-- 91:08 -- 93:00
-- 119:08 -- 120:50
-
-### F2J0QK_3gUo
-- 10:24 -- 14:14
-- 28:09 -- 31:20
-- 31:47 -- 34:28
-- 59:30 -- 60:40
-
-### Jnf_dLaVNMU
-- 11:44 -- 15:14
-- 42:46 -- 47:00
-
-### First nights start where the card viewing (看牌) ends (2026-10-25)
-Every first night above (and the night after a re-deal) now starts at the end of the 看牌 tour,
-the cut from the last seat close-up to the table: S21 entries moved 2-7 s earlier than the red-on
-they used to record (65R0r19JyYk 12:27, -ESYZWvQMH4 8:18, ZusP81Ycn-U 7:27, EC-1bimFjo4 7:26 and
-15:44, ...). benchmark.py carries the updated values, CARD_GROUND_TRUTH (the 31 tours) and
-FIRST_NIGHT_GT for the S22 games below.
-
-### S22 first nights (2026-10-25, checked on frames)
-- d3jNiPSqMuI (S22E47 第一局): 看牌 7:06-7:42, night 1 7:42-11:49 (was 7:13: red tablecloth in the tour).
-  All nights (2026-10-26, in GROUND_TRUTH): 7:42-11:49, 25:44-28:26, 28:57-30:46, 38:12-39:49; the 30 s
-  day between nights 2 and 3 is lit purple on the table shot and was merged until 2026-10-26; the game
-  ends on day 5 (final board 1:01:40)
-- iDD3JgXWA-0 (S22E47 第二局, hidden roles): 看牌 8:29-9:09, night 1 9:09-13:35 (commentators
-  9:14-13:32, then the table still red until 13:34); was not detected at all
-- 7SG4f3ZpZP0 (S22E47 第三局, hidden roles): 看牌 8:48-9:26, night 1 9:26-13:49 (commentators); was missing
-- Im5713oy3b4 (S22E48 第一局, hidden roles): 看牌 8:00-8:36, night 1 8:36-12:34 (commentators); was missing
-- 9Yij3uRUp1M (S22E48 第二局 孤注一掷): 看牌 7:50-8:44, night 1 8:44-13:17 with NO red light (masked
-  players + the commentators' picture-in-picture, normal lighting; one red flash at 13:12); detected
-  end 13:52 (first sidebar). Later nights 51:31-56:49, 1:00:35-1:03:15 are red-lit. Was missing,
-  so masks stayed off until 56:49
-- Dv0dRH80XGo (S22E48 第三局): 看牌 6:40-7:21, night 1 7:21-12:06 (was 6:43)
-- zHCN-nyQ9jA (S22E49 第一局): 看牌 6:43-7:26, night 1 7:26-11:29 (was 0:16-11:29)
-- 02bLRRi6RZk (S22E49 第二局): 看牌 5:49-6:30, night 1 6:30-10:53 (was 6:21)
-- zla5T_T4UKQ (S22E49 第三局): 看牌 6:15-6:54, night 1 6:54-11:18. All nights (2026-10-26, in
-  GROUND_TRUTH): 6:54-11:18, 20:15-24:13, 24:55-27:14, 27:38-30:15; the 23 s day between nights 3 and
-  4 (players awake, purple light, no sidebar) was merged into one 24:52-30:16 night until 2026-10-26
-  (user report); the game ends on day 5 (final board 45:50)
-- Later nights of the other S22 games checked on frames 2026-10-26 (no hidden day inside): 9Yij3uRUp1M
-  51:31-56:49 (long cutaways are masked players and the wolves' split screen) and 1:00:35-1:03:15,
-  Dv0dRH80XGo, zHCN-nyQ9jA, 02bLRRi6RZk (its day 1 really runs 10:53-1:04:52, sidebar throughout) and
-  S22E50 G2 bmXW-4CxR7g (18:58-22:45, 23:14-28:04: a 29 s day between, already split)
-
-### S23 test set (2026-10, ground truth generated by frame inspection)
-S23 broadcasts intercut nights with the wolves' masked close-ups and a night graphic, overlay a
-transient (~6s) "天黑请闭眼" banner at night start, and hide the player sidebar for the whole night.
-Boundaries below were read off the red-light transitions frame by frame and cross-checked against
-the top "第X天" day counter and, since E26, the dawn / night-start banners. (The E24 counter jumping
-from 第一天 to 第三天 is not an operator slip: day 2 was a 26s self-destruct day that the first GT
-pass missed; the banners found it.)
-Before the evidence-merge / bounded cut-merge changes these videos gave: E24G1 first night missed
-entirely and second night split; E25G1/E25G2 one 13-50 minute "night" each.
-- xNDz6SStaLo (S23E24 第一局): 9:17 -- 13:13, 1:00:38 -- 1:03:46, 1:04:12 -- 1:05:55  (role map 12/12
-  verified; the 26s day between the last two is a self-destruct: 天亮请睁眼 at 1:03:48, 天黑请闭眼 at 1:04:14)
-- QNxo5hmWLN0 (S23E24 第二局, hidden-roles): 7:03 -- 9:46, 17:20 -- 21:50, 1:28:33 -- 1:31:57, 1:32:21 -- 1:34:45
-  (re-dealt: the first game was abandoned at its first dawn, commentators 9:46-16:39, second
-  看牌 16:39-17:20; that second night 1 is covered by the commentators and was missing before 2026-10-25)
-  (24s self-destruct day; the red light after the 1:34:48 dawn banner is daytime)
-- bzsBWNpIwpo (S23E25 第一局): 11:10 -- 15:00, 1:04:06 -- 1:06:40, 1:12:19 -- 1:14:01  (role map 12/12)
-- fgw-4eUV0JE (S23E25 第二局, 诡术之境 config): 6:21 -- 10:24, 1:17:52 -- 1:20:54  (role map 12/12)
-- S23E26 (all four games, 2026-10-15; each pulled through the real front-end/CLI path):
-  - X5J6PIMh368 (第一局 预女猎白混): 7:08 -- 11:33 only -- the game ends on day 1 (final board at 38:30)
-  - 3oifxz_xLr4 (第二局 假面舞会): 7:15 -- 11:16, 49:56 -- 54:37, 55:05 -- 55:52 -- a real 28s
-    self-destruct day between the last two (dawn banner 54:42, night banner 55:14)
-  - 40RdPP2AuMs (第三局 机械狼通灵师): 7:53 -- 13:45, 26:21 -- 30:00, 30:31 -- 33:33 -- night 1 holds a
-    152s wolves'-discussion gap (9:08-11:40, no red table at all); 34s self-destruct day at 30:00.
-    Before the banner evidence / 240s cap this gave (7:53-9:09), (11:36-13:45), (26:21-33:33)
-  - CBZfebaxD0E (第四局 机械狼通灵师): 8:08 -- 13:16, 58:51 -- 61:55, 69:48 -- 72:28 (day counter
-    第一天/第二天/第三天 agrees); role map 12/12 after the vertical-label fix (the bare "机械狼" cut
-    from the config line had added a phantom seat 7 and turned seat 3's 通灵师 into 平民)
-- pZ0vo8VRDkA (S23E24 第三局) and HpIM5xTU-t8 (S23E25 第三局) are hidden-roles broadcasts that show
-  almost no red table at night (commentators instead), so the red-light signal yields a partial or
-  empty night list (0 phases on E25G3 before 2026-10-25). Their FIRST nights are now found from the
-  card viewing (FIRST_NIGHT_GT): HpIM5xTU-t8 6:55-11:49; pZ0vo8VRDkA was re-dealt: first deal 8:04-9:00
-  (abandoned at that dawn; the table stays red until 9:00), second deal 看牌 13:47-14:22, night 1
-  14:22-18:13. Their LATER nights are still mostly missed: hidden-roles broadcasts cover every night
-  with the commentators (2-5 min runs of the pre-tour set mid-game in S22E47 G2/G3, S22E48 G1), which
-  could find them the same way -- not needed: since 2026-10-26 analyze.py writes no nights at all for
-  a hidden-roles broadcast. A normal game whose later night had no red table shot at all would still
-  be missed
+## Ground Truth (processing/benchmarks/ground_truth.py)
+What the analysis should find in 74 broadcasts, read off their frames by eye: 9 of S21, 9 of S22, 21 of S23 and the first 35 of S24.
+Card viewings, nights, early role boards, and for the open ones the role label of all 12 seats. The file's docstring explains
+the fields; a comment above a game says what is special about it (re-deals, unlit nights, purple days, covered nights).
+Times with a fraction are exact to 0.25 s, the others to 1 s. The S21-S23 games' nights were read again on 2026-12-31, on
+strips of exact frames 0.25 s apart, because the detector disagreed with the marks of 2026-03 to 2026-10. Those were off by up
+to 8 s (S21's still had the overlay's buffers in them), the detector by 0.25 s at most but for two ends of S23E24 G2, where
+it is 1.75 s late.
+- **Conventions**: a night runs from the red light coming on to it going off, a night after a card viewing from the end of
+  that; an unlit one from the nightfall picture on the studio screen to the dawn picture. The detector's buffers come on top
+- **`benchmark.py [ID ...] [--roles] [--sequential]`** runs the detector on the games it finds in videos/ and videos-dev/ and
+  allows 3 s of difference at each boundary (`also` and `late` where a game has more than one right answer). It prints how
+  many boundaries are within 0.5 s and 1 s too, so that a drift inside those 3 s shows
+- **Results 2026-12-31** (the finished code; 33 games on their real files, the 27 S24 ones deleted earlier fetched once more
+  for it, and 41 on their cached scans, all of those on the real files earlier that day): all 74 games right, with the roles
+  and sides of the 67 that have them. Of 446 night boundaries 95.7 % lie within 0.5 s and 97.3 % within 1 s of the mark.
+  Five are more than 3 s off, where `also` / `late` allow it: three nights without red light, which end at the next sign of
+  a day (S22E48 G2's first +36 s, S24E08 G1's third +14 s, S23E28 G3's fifth, only heard, +6 s), and two whose light goes
+  off and on again near one end (S21E02 G2's last, S24E03 G2's second)
+- **On disk**: 9 S21 games and the user's S23E38/E39 ones in videos/, 19 S22/S23 games in videos-dev/. The S24 games were
+  deleted after their tests (2-3.8 GB each, `download.py --output-dir videos-dev/ID` brings one back)
+- **Adding a game**: contact sheets do it. A frame every 20 s over the whole game shows where the nights are, one every 2 s
+  around each change gives the shot, nine exact frames 0.5 s apart the boundary; two late frames of the role columns give the
+  roles (a 混血儿's ribbon shows its side; S22 recolours a 机械狼's over the game). Write the values down before running the
+  detector, or its answer colours the reading: twice it was the first reading that was wrong, not the detector
+  (S24E07 G1's last night by 50 s, S23E24 G2's last two nights, which had the nightfall picture's time)
+- `original_*` fields in a metadata.json are the user's corrections: S22E47 G1, S22E48 G3 and S22E49 G1 have some

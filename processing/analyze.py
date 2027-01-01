@@ -137,6 +137,8 @@ def run_analysis(video_path, sequential=False, num_workers=0, keep_edits=False):
         "night_phases": night_phases,
         # Card viewing (看牌) before the first night, and again after a re-deal
         "card_phases": phases["card_phases"],
+        # The full role board, where the broadcast showed it before the end
+        "board_phases": phases["board_phases"],
         "name_masks": name_result["name_masks"],
         "role_map": name_result.get("role_map", {}),
         # True for hidden-roles broadcasts (the show keeps roles as 未知 and
@@ -161,6 +163,8 @@ def run_analysis(video_path, sequential=False, num_workers=0, keep_edits=False):
     print(f"  Card viewings found: {len(phases['card_phases'])}")
     print(f"  Night phases found: {len(phases['night_phases'])}"
           + (" (not kept: hidden-roles broadcast)" if hidden_roles and phases["night_phases"] else ""))
+    if phases["board_phases"]:
+        print(f"  Early role boards found: {len(phases['board_phases'])}")
     print(f"  Name mask regions: {len(name_result['name_masks'])}")
     if hidden_roles:
         print("  Hidden-roles broadcast: yes (no nights; masks/role reveal disabled in viewer)")

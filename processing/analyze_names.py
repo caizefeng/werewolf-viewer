@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
-"""Detect character role name regions using PaddleOCR."""
+"""Read the players' roles from the sidebar with PaddleOCR.
+
+By day the broadcast shows six players down each edge of the picture: seat,
+name, a vertical role label on a coloured ribbon, and the director's notes
+next to it. This finds what the viewer has to mask (the role and note columns)
+and which role sits at which seat.
+
+1. Look at frames spread over the game and keep those that show the sidebar
+   (the same pixels in each, see broadcast.sidebar_presence)
+2. Read the two role columns of several such frames in one OCR call
+3. Give every seat the role read most often, and its side (wolf or good)
+"""
 
 import argparse
 import json
@@ -10,12 +21,13 @@ import os
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
 import re
-from collections import Counter
+from collections import Counter, deque
 
 import cv2
 import numpy as np
 from paddleocr import PaddleOCR
 
+from broadcast import role_strip, sidebar_presence
 from platform_compat import WINDOWS  # importing it also gives UTF-8 output on Windows
 
 # Local model directory (self-contained, no global cache dependency)
@@ -39,43 +51,40 @@ ROLE_NAMES = [
     "杠精",
     # S23 configurations (added 2026-10-18 from 诡术之境 / 青丘夜影 broadcasts)
     "诡术师", "白泽", "九尾", "九尾狐",
+    # 史昂撒加 configuration (the junior tournament, 2026-12)
+    "史昂", "撒加", "童虎",
 ]
 ROLE_SET = set(ROLE_NAMES)
 
-# The broadcast sometimes annotates a role on its ribbon instead of naming
-# it: a 机械狼 that has copied a role is labelled "机械通灵" / "机械预言" /
-# "机械女巫" (prefix + the copied role, abbreviated). The reveal panel still
-# calls it 机械狼 (the user plays as the wolf, whatever it learned).
-COMPOUND_ROLE_PREFIXES = {"机械": "机械狼"}
+# The broadcast sometimes annotates a role on its ribbon instead of naming it:
+# a 机械狼 that has copied a role is labelled "机械通灵" / "机械守卫" / "机械平民",
+# a 盗宝大师 playing with a stolen one "盗宝摄梦" / "盗宝通灵" (prefix + that role,
+# abbreviated). The reveal panel calls them by their own name.
+COMPOUND_ROLE_PREFIXES = {"机械": "机械狼", "盗宝": "盗宝大师"}
 
-# Readings the OCR gets consistently wrong in some fonts (so the
-# consistent-label rule below would otherwise keep them as new roles)
-ROLE_ALIASES = {"自神": "白神"}   # S22 ribbon font: 白 read as 自 in every frame
+# What the OCR makes of some labels in every frame, because of their season's
+# font (the consistent-label rule below would keep these as new roles)
+ROLE_ALIASES = {"艾巫": "女巫", "文巫": "女巫", "项言家": "预言家", "川械狼": "机械狼",   # S21
+                "自神": "白神"}   # S22
 
-# Faction from the ribbon colour behind a label: the broadcast paints wolf
-# ribbons red and everyone else's green (S23 gods and villagers) or cream
-# (S22 villagers). The box measured is the label box narrowed 15% on each
-# side and grown 25% vertically: the ribbon core behind and around the
-# glyphs, never the column next to it. A box grown sideways picked up the
-# red vote/badge markers that sit beside a ribbon early in a game, and on a
-# cream S22 villager there is no green to outvote them, so two 平民 came out
-# "wolf" (S22E41 G2, first 8 scan frames red ~0.31). Measured with the core
-# box over four S22/S23 games: wolves red 0.43-0.69 (green <= 0.02), every
-# good-side ribbon red <= 0.01. So wolf = red >= RIBBON_RED_MIN and red >
-# green. The viewer ORs this with the role name containing 狼, so colour
-# only ever ADDS wolf-side roles whose names do not say wolf (假面, 盗宝大师,
-# 九尾, 诡术师) and can never demote a named wolf.
-RIBBON_RED_MIN = 0.2
+# Which side a role is on, where its name tells. Every name with 狼 in it is a
+# wolf too. The others -- 混血儿, who takes the side of the player it chose, and
+# labels ROLE_NAMES doesn't know -- go by their ribbon's colour (_side_by_ribbon).
+# The colour alone doesn't do: it changes with the season (villagers green in
+# S23, cream in S22, brown in S24, which counted as red) and even for one
+# evening (golden wolves in S24E08's Christmas skin).
+WOLF_ROLES = {"假面", "盗宝大师", "九尾", "九尾狐", "诡术师", "石像鬼", "撒加"}
+GOOD_ROLES = {"预言家", "女巫", "猎人", "白痴", "白神", "守卫", "村民", "平民", "通灵师", "长老", "骑士",
+              "定序王子", "魔术师", "舞者", "毒师", "蒙面人", "摄梦人", "白泽", "史昂", "童虎"}
 
 # Standard 12-player sidebar layout: seats 1-6 top-to-bottom on the left,
-# 7-12 on the right, at a fixed row pitch. Used to infer a row's seat number
-# from its vertical position whenever its number badge wasn't OCR'd.
+# 7-12 on the right, at a fixed row pitch. A row's seat follows from its height.
 SEAT_BASE = {"left": 1, "right": 7}
-SEAT_ROW_SPACING = 0.16   # fallback row pitch (fraction of frame height)
-SEAT_FIRST_ROW_Y = 0.125  # fallback center of the first row
+SEAT_ROW_SPACING = 0.162  # row pitch (fraction of frame height; 0.160-0.163)
+SEAT_FIRST_ROW_Y = 0.11   # center of the first row (S21-S23 0.117, S24 0.103)
 
-# Seat rows sit at the same places in every broadcast (S21-S23 measured:
-# centres 0.117 + 0.16 * i within 0.005), so seat reveal never depends on a
+# Seat rows sit at the same places in every broadcast (S21-S24 measured:
+# centres 0.103-0.117 + 0.16 * i), so seat reveal never depends on a
 # label being read. The layout (first-row centre, pitch) is fitted by least
 # squares to whatever rows were read and otherwise falls back to the
 # constants; a seat whose label was not recognised still gets its band, with
@@ -103,108 +112,188 @@ BAND_GUARD = 0.013
 # claims), so the audience is already blind
 UNKNOWN_LABEL = "未知"
 
-
-def sample_frames(video_path, start_sec=60, end_sec=300, interval=1):
-    """Yield (sec, frame) tuples from video at given interval.
-
-    Uses sequential grab/read from the start position instead of seeking
-    to each frame individually. A frame-index cursor keeps samples
-    frame-accurate for fractional frame rates. Generator stops reading
-    when the consumer breaks out of the loop.
-    """
-    cap = cv2.VideoCapture(video_path)
-    try:
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        duration = total_frames / fps
-        end_sec = min(end_sec, duration)
-
-        # Seek to first sample position; pos = frame index of the next read
-        pos = int(round(start_sec * fps))
-        if pos > 0:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, pos)
-
-        for sec in range(int(start_sec), int(end_sec), interval):
-            target = int(round(sec * fps))
-            while pos < target and cap.grab():
-                pos += 1
-            ret, frame = cap.read()
-            if not ret:
-                break
-            pos += 1
-            yield (sec, frame)
-    finally:
-        cap.release()
+CJK = r"[\u4e00-\u9fff]"   # a Chinese character
 
 
-def ocr_items_in_frame(ocr, frame, edge_ratio=0.30, min_score=0.5):
-    """OCR the left and right edge strips, return every text box found.
+# Frames looked at to find those that show the sidebar (it is up for 40-70 % of
+# a game) and how far the notes reach; how many of these go into one OCR call,
+# and the calls made: the first number always, up to the second while some seat
+# has no label
+LOOK_FRAMES = 64
+TILE_FRAMES = 4
+TILES = (2, 4)
+TILE_GAP = 24   # px of black between the columns of a tile
+# The role columns, a little wider than the ribbons (0.100-0.128 and
+# 0.877-0.905 of the width in every season); the notes begin right past them.
+# Below FOOT the ribbon alone counts: the channel's watermark touches the last
+# label on the right there, and the two would be read as one text or not at all
+ROLE_COLUMNS = (("left", 0.088, 0.140), ("right", 0.865, 0.917))
+RIBBON_MARGIN = 0.012
+FOOT = 0.95
+MIN_ROWS = 8    # seats with a label for the role columns to count as read
+EDGE_FRAMES = 16   # frames read whole when the role columns show nothing
 
-    Both crops go through one predict() call. edge_ratio=0.30 keeps the
-    center stage out while capturing the director's note column, which sits
-    just inward of the role names. Coordinates are normalized to the full
-    frame. Boxes exceeding the crop width (PaddleOCR can inflate coords on
-    narrow crops) are dropped.
-    """
-    h, w = frame.shape[:2]
-    x_right = int(w * (1 - edge_ratio))
-    crops = [
-        ("left", 0, frame[:, :int(w * edge_ratio)]),
-        ("right", x_right, frame[:, x_right:]),
-    ]
-    results = ocr.predict([c[2] for c in crops])
+
+def _box_items(result, picture, origin, x_range, size, side, min_score=0.5):
+    """The text boxes of an OCR result that belong to one picture in it, as
+    items: text, position in the full frame (fractions), and for vertical text
+    the ribbon's colour.
+
+    x_range: where the picture lies in what was read (px). origin: its left
+    edge in the full frame (px). size: the full frame's (width, height)."""
+    w, h = size
     items = []
-    for (side, x_offset, crop), result in zip(crops, results):
-        crop_w = crop.shape[1]
-        texts = result.get("rec_texts", [])
-        scores = result.get("rec_scores", [])
-        polys = result.get("dt_polys", [])
-        for text, score, poly in zip(texts, scores, polys):
-            if score < min_score:
-                continue
-            poly = np.array(poly)
-            x1, y1 = poly.min(axis=0)
-            x2, y2 = poly.max(axis=0)
-            if x2 > crop_w:
-                continue
-            vert = bool((y2 - y1) > (x2 - x1))
-            item = {
-                "side": side, "text": text.strip(), "score": float(score),
-                "x0": round((x_offset + x1) / w, 4),
-                "x1": round((x_offset + x2) / w, 4),
-                "y0": round(y1 / h, 4), "y1": round(y2 / h, 4),
-                # Sidebar role labels are vertical text; notes, names, the
-                # config line and the watermark are horizontal
-                "vert": vert,
-            }
-            if vert:
-                item["red"], item["green"] = _ribbon_colour(frame, x_offset + x1, y1, x_offset + x2, y2)
-            items.append(item)
+    for text, score, poly in zip(result.get("rec_texts", []), result.get("rec_scores", []),
+                                 result.get("dt_polys", [])):
+        poly = np.array(poly)
+        x1, y1 = poly.min(axis=0)
+        x2, y2 = poly.max(axis=0)
+        # (the OCR can inflate boxes past the edge of a narrow picture)
+        if score < min_score or not x_range[0] <= (x1 + x2) / 2 < x_range[1] or x2 > x_range[1] + TILE_GAP / 2:
+            continue
+        x1, x2 = x1 - x_range[0], x2 - x_range[0]
+        # The sidebar's role labels are vertical text; notes, names, the
+        # config line and the watermark are horizontal
+        vert = bool((y2 - y1) > (x2 - x1))
+        items.append({"side": side, "text": text.strip(), "score": float(score),
+                      "x0": round((origin + x1) / w, 4), "x1": round((origin + x2) / w, 4),
+                      "y0": round(y1 / h, 4), "y1": round(y2 / h, 4), "vert": vert,
+                      "colours": _ribbon_colours(picture, x1, y1, x2, y2) if vert else None})
     return items
 
 
-def _ribbon_colour(frame, x0, y0, x1, y1, grow_x=-0.15, grow_y=0.25):
-    """Fractions of red-hued and green-hued saturated pixels in a label box
-    grown by (grow_x, grow_y) of its size (negative = shrunk): the ribbon
-    core behind and just above/below the text, not the column beside it."""
+def _role_columns(frame):
+    """The two ROLE_COLUMNS of a frame."""
     h, w = frame.shape[:2]
-    bw, bh = x1 - x0, y1 - y0
-    xa, xb = max(0, int(x0 - grow_x * bw)), min(w, int(x1 + grow_x * bw))
-    ya, yb = max(0, int(y0 - grow_y * bh)), min(h, int(y1 + grow_y * bh))
-    box = frame[ya:yb, xa:xb]
-    if box.size == 0:
-        return 0.0, 0.0
-    hsv = cv2.cvtColor(box, cv2.COLOR_BGR2HSV)
-    hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
-    coloured = (sat > 60) & (val > 35)
-    n = box.shape[0] * box.shape[1]
-    red = float((coloured & ((hue < 12) | (hue > 165))).sum() / n)
-    green = float((coloured & (hue >= 35) & (hue <= 100)).sum() / n)
-    return round(red, 3), round(green, 3)
+    columns = [frame[:, int(a * w):int(b * w)].copy() for _, a, b in ROLE_COLUMNS]
+    margin = int(RIBBON_MARGIN * w)
+    for column in columns:
+        column[int(FOOT * h):, :margin] = column[int(FOOT * h):, -margin:] = 0
+    return columns
+
+
+def read_role_columns(ocr, frames, size):
+    """The labels in the role columns of several frames (each _role_columns'
+    result), as a list of items per frame. All the columns go into one picture
+    side by side: that costs 2 s per frame, reading a frame's edges 7 s."""
+    w, h = size
+    gap = np.zeros((h, TILE_GAP, 3), np.uint8)
+    parts, places, x = [gap], [], TILE_GAP
+    for k, columns in enumerate(frames):
+        for (side, a, _), column in zip(ROLE_COLUMNS, columns):
+            parts += [column, gap]
+            places.append((k, side, column, int(a * w), (x, x + column.shape[1])))
+            x += column.shape[1] + TILE_GAP
+    result = ocr.predict(np.concatenate(parts, axis=1))[0]
+    out = [[] for _ in frames]
+    for k, side, column, origin, x_range in places:
+        # Words only: an ornament beside a ribbon can read as a digit, which
+        # would pass for a seat badge (see _infer_seats)
+        out[k] += [it for it in _box_items(result, column, origin, x_range, size, side)
+                   if re.search(CJK, it["text"])]
+    return out
+
+
+def read_edges(ocr, frame, edge_ratio=0.30):
+    """The text in the left and right 30 % of a frame, as items: for a sidebar
+    whose columns are not where they used to be. This includes the seat badges
+    outward of the role column, which then tell the seats, and the notes
+    inward of it."""
+    h, w = frame.shape[:2]
+    edges = [("left", 0, frame[:, :int(w * edge_ratio)]),
+             ("right", int(w * (1 - edge_ratio)), frame[:, int(w * (1 - edge_ratio)):])]
+    results = ocr.predict([picture for _, _, picture in edges])
+    return [it for (side, x, picture), result in zip(edges, results)
+            for it in _box_items(result, picture, x, (0, picture.shape[1]), (w, h), side)]
+
+
+def _ribbon_colours(picture, x0, y0, x1, y1):
+    """The colours of the ribbon behind a label, lettering included: the share
+    of its pixels in each of 16 levels of B x G x R. Only the upper half, from
+    above the first character to the middle: S24's ribbons all fade to gold
+    towards the tip."""
+    half, yc = 1.45 * (x1 - x0), (y0 + y1) / 2
+    box = picture[max(0, int(yc - half)):int(yc), max(0, int(x0)):int(x1)].reshape(-1, 3)
+    if not len(box):
+        return None
+    return np.bincount((box >> 4).astype(int) @ (256, 16, 1), minlength=4096) / len(box)
+
+
+# ── The director's notes ──
+
+# They run from the role column towards the middle: orange letters with a dark
+# outline that stay in place for minutes while the picture behind them changes.
+# Lines have 13 characters at most (0.18 of the width). Per side: from, to
+# (fractions of the width), and how far down: the plate with the board's name is
+# at the bottom left, the watermark at the bottom right
+NOTE_COLUMNS = (("left", 0.140, 0.335, 0.895), ("right", 0.865, 0.670, 0.975))
+NOTE_TOP = 0.075     # below the plate with the day
+NOTE_PAIRS = 3       # each look is compared with the next ... looks
+
+
+def _note_columns(frame):
+    """Per side, the NOTE_COLUMNS of a frame running away from the role
+    column, as (picture at 1/4 size, is it a letter's colour?, is it dark?)."""
+    h, w = frame.shape[:2]
+    out = []
+    for _, a, b, bottom in NOTE_COLUMNS:
+        part = frame[:int(bottom * h)]
+        part = part[:, int(a * w):int(b * w)] if a < b else part[:, int(b * w):int(a * w)][:, ::-1]
+        blue, green, red = np.moveaxis(part.astype(np.int16), 2, 0)
+        letter = (red > 185) & (green > 105) & (red - blue > 70) & (red - green < 125) & (green - blue > 10)
+        out.append((part[::4, ::4].astype(np.int16), letter, part.max(axis=2) < 120))
+    return out
+
+
+def _note_reach(one, other, size):
+    """How many pixels the longest line of notes covers in a side's column
+    (_note_columns) of two looks: what is a letter in both although the picture
+    changed. 0 without such a line, or when the picture is the same."""
+    (picture1, letter1, dark1), (picture2, letter2, dark2) = one, other
+    unit = size[1] / 1080
+    near = cv2.dilate((letter1 | letter2).astype(np.uint8), np.ones((9, 9), np.uint8))[::4, ::4] > 0
+    change = np.abs(picture1 - picture2).mean(axis=2)[~near]
+    if change.size < 500 or change.mean() < 18:
+        return 0
+    outline = cv2.dilate((dark1 & dark2).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    steady = letter1 & letter2 & outline
+    line = int(27 * unit)
+    reach = 0
+    for y in range(int(NOTE_TOP * size[1]), steady.shape[0] - line + 1, max(1, line // 3)):
+        cols = np.flatnonzero(steady[y:y + line].sum(axis=0) >= 3)
+        # A line starts at the role column; its characters are 28 px apart
+        if len(cols) < 20 * unit or cols[0] > 65 * unit:
+            continue
+        gaps = np.flatnonzero(np.diff(cols) > 30 * unit)
+        n = gaps[0] + 1 if len(gaps) else len(cols)
+        if n >= 0.35 * (cols[n - 1] - cols[0]):
+            reach = max(reach, int(cols[n - 1]))
+    return reach
+
+
+def _side_by_name(role):
+    """"wolf", "good", or "" when the name doesn't tell."""
+    if "狼" in role or role in WOLF_ROLES:
+        return "wolf"
+    return "good" if role in GOOD_ROLES else ""
+
+
+def _side_by_ribbon(colours, known):
+    """The side of a role by its ribbon: that of the ribbon most like it among
+    `known`, the (colours, side) of the same broadcast's roles whose names tell.
+    "" when there is nothing to compare with on either side.
+
+    Compared as wholes (_ribbon_colours), as no single colour of a ribbon can
+    be measured in every season: S22's light ones are mostly covered by the
+    dark outlines of a three-character label. Of 264 ribbons in 22 games each
+    was closest to one of its own side."""
+    if colours is None or {side for _, side in known} != {"wolf", "good"}:
+        return ""
+    return max(known, key=lambda k: np.minimum(k[0], colours).sum())[1]
 
 
 def _roles_from_items(items):
-    """Exact role-name boxes from raw OCR items.
+    """Exact role-name boxes from OCR items.
 
     Exact match only (notes and the watermark contain role words too), and
     only vertical boxes: the sidebar's role labels are the only vertical
@@ -213,17 +302,12 @@ def _roles_from_items(items):
     box adds a phantom seat and stretches the role column over the note
     column, where "验7平民" then snaps to 平民 (S23E26 G4).
     """
-    regions = []
-    for it in items:
-        if it["text"] in ROLE_SET and it.get("vert", True):
-            regions.append({
-                "x": it["x0"], "y": it["y0"],
-                "w": round(it["x1"] - it["x0"], 4),
-                "h": round(it["y1"] - it["y0"], 4),
-                "text": it["text"], "side": it["side"],
-                "red": it.get("red"), "green": it.get("green"),
-            })
-    return regions
+    return [_region(it, it["text"]) for it in items if it["vert"] and it["text"] in ROLE_SET]
+
+
+def _region(it, role, **extra):
+    return {"x": it["x0"], "y": it["y0"], "w": round(it["x1"] - it["x0"], 4), "h": round(it["y1"] - it["y0"], 4),
+            "text": role, "side": it["side"], "colours": it["colours"], **extra}
 
 
 def _levenshtein(a, b):
@@ -249,13 +333,13 @@ def _snap_role_kind(text):
 
     OCR of the vertical labels occasionally drops or adds a character
     ("械狼" for 机械狼, "狼人学" for 狼人, "自神" for 白神). An exact name
-    wins ("exact"), then an annotated 机械狼 ("prefix"), then containment in
+    wins ("exact"), then an annotated role ("prefix"), then containment in
     either direction ("contain"), then edit distance 1 ("edit"); anything
     further apart (including 未知) stays unmatched (None, None). "edit" is
     the fallible one: a real role one character away from a known name
     (诡术师 vs 狼术师, 白泽 vs 白痴) looks like a misread of it, which is why
-    _recover_misread_roles refuses "edit" for labels read the same way in
-    several frames.
+    _recover_misread_roles refuses "edit" for short labels read the same way
+    in several frames.
     """
     if text in ROLE_SET:
         return text, "exact"
@@ -286,8 +370,12 @@ def _snap_role_kind(text):
 # no known role matches (a role the list does not know yet -- 九尾 in 青丘夜影
 # before it was added) and it is never bent to a known name by edit
 # distance (诡术师 would become 狼术师, 白泽 would become 白痴). Containment
-# and 机械 prefixes still apply (械狼 -> 机械狼, 狼人学 -> 狼人).
+# and the prefixes still apply (械狼 -> 机械狼, 狼人学 -> 狼人), and so does edit
+# distance for a label of LONG_LABEL characters: with all but one of them
+# those of a known role it is that role, whatever the font makes of the last
+# (定序王丽 and 定序王景 for 定序王子, S22E49 G2).
 CONSISTENT_LABEL_FRAMES = 3
+LONG_LABEL = 4
 
 
 def _recover_misread_roles(all_regions, all_items):
@@ -301,7 +389,7 @@ def _recover_misread_roles(all_regions, all_items):
     this such a row vanishes from the role map and can't be revealed.
     """
     recovered = list(all_regions)
-    seen = Counter(it["text"] for it in all_items if it.get("vert"))
+    seen = Counter(it["text"] for it in all_items if it["vert"])
     kept_unknown = set()
     for side in ("left", "right"):
         regs = [r for r in all_regions if r["side"] == side]
@@ -311,141 +399,48 @@ def _recover_misread_roles(all_regions, all_items):
         col_w = max(float(np.median([r["w"] for r in regs])), 0.01)
         for it in all_items:
             t = it["text"]
-            if it["side"] != side or t in ROLE_SET or not it.get("vert", True):
+            if it["side"] != side or t in ROLE_SET or not it["vert"]:
                 continue
-            if not (2 <= len(t) <= 5) or not re.search(r"[\u4e00-\u9fff]", t):
+            if not (2 <= len(t) <= 5) or not re.search(CJK, t):
                 continue
             xc = (it["x0"] + it["x1"]) / 2
             if abs(xc - cx) > col_w * 0.6 or (it["x1"] - it["x0"]) > col_w * 1.6:
                 continue
             role, how = _snap_role_kind(t)
             consistent = seen[t] >= CONSISTENT_LABEL_FRAMES and t != UNKNOWN_LABEL
-            if consistent and how in (None, "edit"):
+            if consistent and (how is None or how == "edit" and len(t) < LONG_LABEL):
                 role = t            # a label the list does not know, read the same way every time
                 kept_unknown.add(t)
             elif role is None:
                 continue
-            recovered.append({"x": it["x0"], "y": it["y0"],
-                              "w": round(it["x1"] - it["x0"], 4),
-                              "h": round(it["y1"] - it["y0"], 4),
-                              "text": role, "side": side, "recovered": True,
-                              "red": it.get("red"), "green": it.get("green")})
+            recovered.append(_region(it, role, recovered=True))
     if kept_unknown:
         print(f"  Labels kept as read (not in ROLE_NAMES, consistent across frames): {sorted(kept_unknown)}")
     return recovered
 
 
-def detect_names_in_frame(ocr, frame, edge_ratio=0.30):
-    """Run OCR on the frame edges, return role-name bounding boxes."""
-    return _roles_from_items(ocr_items_in_frame(ocr, frame, edge_ratio=edge_ratio))
-
-
-def analyze_name_regions_with_ocr(ocr, video_path):
-    """Run name detection with a pre-initialized OCR instance.
-
-    Returns (masks, unique_texts) tuple (role map omitted).
-    """
-    masks, _role_map, texts, _hidden_roles = _analyze(ocr, video_path)
-    return masks, texts
-
-
-def probe_sidebar(ocr, video_path, fractions=(0.15, 0.25, 0.35, 0.5, 0.65, 0.8, 0.9)):
-    """OCR the sidebar at a few points spread over the whole video.
-
-    Returns [{t, unknown, roles}] per probe. Used (a) to detect hidden-roles
-    broadcasts robustly -- the sidebar can be absent for minutes (intermission
-    screens) or show a transient placeholder, so one scan window is not
-    enough -- and (b) to pick the role-scan window: the first probe that
-    shows role labels tells where the game is on screen.
-    """
-    cap = cv2.VideoCapture(video_path)
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    dur = cap.get(cv2.CAP_PROP_FRAME_COUNT) / fps
-    probes = []
-    for fr in fractions:
-        t = int(dur * fr)
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(t * fps)))
-        ok, frame = cap.read()
-        if not ok:
-            continue
-        items = ocr_items_in_frame(ocr, frame)
-        probes.append({
-            "t": t,
-            "unknown": sum(1 for it in items if it["text"] == UNKNOWN_LABEL),
-            "roles": len(_roles_from_items(items)),
-        })
-    cap.release()
-    return probes
-
-
-def _scan_range(ocr, video_path, start_sec, end_sec, interval, min_named_frames=8):
-    """Scan a range. Returns (regions, items, num_sampled, unknown_frames).
-
-    Accumulates raw OCR items (for the role map) from frames containing role
-    names, stopping after min_named_frames such frames. unknown_frames counts
-    frames showing two or more 未知 labels (hidden-roles games); once three
-    such frames are seen with no role names at all, the scan stops early.
-    """
-    all_regions = []
-    all_items = []
-    found_any = False
-    named = 0
-    num_sampled = 0
-    unknown_frames = 0
-    gen = sample_frames(video_path, start_sec=start_sec, end_sec=end_sec,
-                        interval=interval)
-    try:
-        for sec, frame in gen:
-            num_sampled += 1
-            items = ocr_items_in_frame(ocr, frame)
-            if sum(1 for it in items if it["text"] == UNKNOWN_LABEL) >= 2:
-                unknown_frames += 1
-            regions = _roles_from_items(items)
-            if regions:
-                if not found_any:
-                    print(f"  First names detected at {sec}s")
-                    found_any = True
-                all_regions.extend(regions)
-                all_items.extend(items)
-                named += 1
-                if named >= min_named_frames:
-                    print(f"  Collected {named} named frames by {sec}s")
-                    break
-            elif unknown_frames >= 3 and named == 0:
-                print(f"  Hidden-roles labels in {unknown_frames} frames, no roles — stopping scan at {sec}s")
-                break
-    finally:
-        gen.close()
-    return all_regions, all_items, num_sampled, unknown_frames
-
-
 def _cluster_rows(regs, tol=0.05):
     """Group role boxes into player rows by vertical position (majority role
     per row tolerates per-frame OCR noise). Each row carries the median
-    label box (ty0..ty1) for its reveal band."""
-    pts = sorted((r["y"] + r["h"] / 2, r["y"], r["y"] + r["h"], r["text"],
-                  0.5 if r.get("recovered") else 1.0, r.get("red"), r.get("green")) for r in regs)
+    label box (ty0..ty1) for its reveal band and the ribbon's mean colours."""
     clusters = []
-    for yc, y0, y1, role, wgt, red, green in pts:
-        if clusters and yc - clusters[-1]["last"] <= tol:
-            c = clusters[-1]
-            c["ys"].append(yc); c["tops"].append(y0); c["bots"].append(y1)
-            c["votes"][role] += wgt; c["last"] = yc
+    for r in sorted(regs, key=lambda r: r["y"] + r["h"] / 2):
+        yc = r["y"] + r["h"] / 2
+        if clusters and yc - clusters[-1][-1][0] <= tol:
+            clusters[-1].append((yc, r))
         else:
-            c = {"ys": [yc], "tops": [y0], "bots": [y1], "reds": [], "greens": [],
-                 "votes": Counter({role: wgt}), "last": yc}
-            clusters.append(c)
-        if red is not None and green is not None:
-            c["reds"].append(red); c["greens"].append(green)
+            clusters.append([(yc, r)])
     out = []
     for c in clusters:
-        red = float(np.median(c["reds"])) if c["reds"] else None
-        green = float(np.median(c["greens"])) if c["greens"] else None
-        faction = "" if red is None else ("wolf" if red >= RIBBON_RED_MIN and red > green else "good")
-        out.append({"role": c["votes"].most_common(1)[0][0],
-                    "yc": float(np.median(c["ys"])), "count": len(c["ys"]),
-                    "ty0": float(np.median(c["tops"])), "ty1": float(np.median(c["bots"])),
-                    "faction": faction, "red": red, "green": green})
+        votes = Counter()
+        for _, r in c:
+            votes[r["text"]] += 0.5 if r.get("recovered") else 1.0
+        colours = [r["colours"] for _, r in c if r["colours"] is not None]
+        out.append({"role": votes.most_common(1)[0][0],
+                    "yc": float(np.median([yc for yc, _ in c])),
+                    "ty0": float(np.median([r["y"] for _, r in c])),
+                    "ty1": float(np.median([r["y"] + r["h"] for _, r in c])),
+                    "colours": np.mean(colours, axis=0) if colours else None})
     return out
 
 
@@ -461,17 +456,28 @@ def _bands_from_centers(cs):
     return bands
 
 
-def _infer_seats(rows, ocr_nums, side):
-    """Seat number for every row from vertical position, anchored on the
-    badges OCR did read.
+def _standard_row(yc):
+    """Which of a side's six rows (0-5) a height belongs to in the standard
+    layout, or None when it lies between two."""
+    row = (yc - SEAT_FIRST_ROW_Y) / SEAT_ROW_SPACING
+    return round(row) if abs(row - round(row)) < 0.3 and 0 <= round(row) <= 5 else None
 
-    Seats run top-to-bottom (1-6 left, 7-12 right) at a fixed pitch, so for
-    any anchored row the seat of row i is anchor_seat + round(dy / pitch).
-    Every anchored row votes for every row; the majority wins. With no
-    anchor on a side, fall back to the standard layout geometry.
+
+def _infer_seats(rows, ocr_nums, side):
+    """Seat number for every row from its vertical position.
+
+    Seats run top-to-bottom (1-6 left, 7-12 right) at a fixed pitch and at the
+    same heights in every season so far. Only when some row is not at one of
+    those do the badges the OCR read count: for an anchored row the seat of row
+    i is anchor_seat + round(dy / pitch), and the majority over all anchored
+    rows wins. (Badges first, one ornament read as "9" next to seat 1 moved the
+    whole side of S24E11 G1 to 9-14.)
     """
     n = len(rows)
     ys = [r["yc"] for r in rows]
+    standard = [_standard_row(y) for y in ys]
+    if None not in standard and len(set(standard)) == n:
+        return [SEAT_BASE[side] + row for row in standard]
     diffs = [b - a for a, b in zip(ys, ys[1:]) if b - a > 0.05]
     pitch = float(np.median(diffs)) if diffs else SEAT_ROW_SPACING
     anchors = [(ys[i], Counter(v).most_common(1)[0][0])
@@ -559,13 +565,12 @@ def build_role_map(all_items, all_regions):
                 why = "taken" if seats[i] in found else f"outside {lo}-{hi}"
                 print(f"  Dropping {side} row '{row['role']}' at y={row['yc']:.2f}: seat {seats[i]} is {why}")
                 continue
-            # A role whose name says 狼 is wolf-side whatever the ribbon measured:
-            # S22 recolours a 机械狼's ribbon over the game (cream while it has
-            # learned a villager, red once it holds the knife), so an early scan
-            # can see no red at all
-            faction = "wolf" if "\u72fc" in row["role"] else row.get("faction", "")
             found[seats[i]] = {"role": row["role"], "label": (row["ty0"], row["ty1"]), "yc": row["yc"],
-                               "faction": faction}
+                               "colours": row["colours"], "faction": _side_by_name(row["role"])}
+
+    known = [(f["colours"], f["faction"]) for f in found.values() if f["faction"] and f["colours"] is not None]
+    for f in found.values():
+        f["faction"] = f["faction"] or _side_by_ribbon(f["colours"], known)
 
     first, pitch = _fit_layout([((seat - 1) % 6, f["yc"]) for seat, f in found.items()])
     role_map = {"left": [], "right": []}
@@ -590,24 +595,23 @@ def build_role_map(all_items, all_regions):
     return role_map
 
 
-# Fraction of frame width the mask extends inward past the role column, to
-# cover the director's running description/opinion next to each role
-# ("验9查杀", "觉得1不是狼"…) — those give the role away as much as the name.
-# Fixed (not measured): the note column is a fixed-width UI element, and
-# measuring it tripped over centered banners (title, config line, ticker).
-# 0.12 was too short: a full note line ("觉得3-5-8-9有身份", "11不是女巫就是
-# 混子") reaches ~0.131 past the ribbon in S22 and S23, so its last character
-# showed, and the user widened S22E47 G1's masks by hand to 0.172 on both
-# sides (2026-10-23). 0.17 matches that with ~0.04 to spare.
-NOTE_EXTEND = 0.17
+# The masks also cover the director's running notes next to each role ("验9查杀",
+# "觉得1不是狼"): those give the role away as much as the label. NOTE_EXTEND
+# (fraction of the width past the role label) covers lines of 11 characters;
+# where longer ones were seen (_note_reach) the mask follows them, up to
+# MASK_LIMIT, where the stage begins. With 0.12 the last character of a full line
+# showed, and the user widened S22E47 G1's masks by hand to 0.172 (2026-10-23).
+NOTE_EXTEND = 0.175
+NOTE_MARGIN = 0.012   # past the last letter found, whose far strokes can be missed
+MASK_LIMIT = 0.32     # and 1 - that on the right
 
 
-def build_masks(all_regions):
-    """Mask each side's role column plus the adjacent note column.
+def build_masks(all_regions, notes=None):
+    """Mask each side's role column plus the notes next to it.
 
     Outer edge = role column edge (10th/90th percentile, so a stray box can't
-    widen it); inner edge = role edge + NOTE_EXTEND toward center, clamped so
-    the mask can never reach the central stage.
+    widen it); inner edge = role edge + NOTE_EXTEND towards the middle, or
+    past the longest note seen (`notes`, {side: x} from read_labels).
     """
     masks = []
     pad = 0.015
@@ -617,115 +621,156 @@ def build_masks(all_regions):
             continue
         rx0 = float(np.percentile([r["x"] for r in regs], 10))
         rx1 = float(np.percentile([r["x"] + r["w"] for r in regs], 90))
+        far = (notes or {}).get(side)
         if side == "left":
             x_min = max(0.0, rx0 - pad)
-            x_max = min(0.32, rx1 + NOTE_EXTEND)
+            x_max = min(MASK_LIMIT, max(rx1 + NOTE_EXTEND, far + NOTE_MARGIN if far else 0))
         else:
-            x_min = max(0.68, rx0 - NOTE_EXTEND)
+            x_min = max(1 - MASK_LIMIT, min(rx0 - NOTE_EXTEND, far - NOTE_MARGIN if far else 1))
             x_max = min(1.0, rx1 + pad)
-        masks.append({"x": round(x_min, 4), "y": 0,
-                      "w": round(x_max - x_min, 4), "h": 1.0})
+        masks.append({"x": round(float(x_min), 4), "y": 0,
+                      "w": round(float(x_max - x_min), 4), "h": 1.0})
     return masks
 
 
+# No labels read: the standard layout (role columns at 0.10-0.13 / 0.87-0.90
+# of the width) plus the note columns
+DEFAULT_MASKS = [
+    {"x": 0.05, "y": 0, "w": 0.25, "h": 1.0},
+    {"x": 0.70, "y": 0, "w": 0.25, "h": 1.0},
+]
+
+
+def _spread(n):
+    """0..n-1 in an order whose every beginning is spread over the range."""
+    order, step = [], n
+    while len(order) < n:
+        order += [i for i in range(step // 2, n, step) if i not in order]
+        step = max(1, step // 2)
+        if step == 1:
+            order += [i for i in range(n) if i not in order]
+    return order
+
+
+def _rows_read(read):
+    """Number of seats with a role or 未知 label at one of the standard rows."""
+    seats = {(it["side"], _standard_row((it["y0"] + it["y1"]) / 2)) for items in read for it in items
+             if it["vert"] and (it["text"] == UNKNOWN_LABEL or _snap_role(it["text"]))}
+    return len([row for _, row in seats if row is not None])
+
+
+def _unknown_frames(read):
+    """Number of frames with two 未知 labels or more."""
+    return sum(1 for items in read if sum(it["text"] == UNKNOWN_LABEL for it in items) >= 2)
+
+
+def read_labels(ocr, video_path):
+    """(labels, notes): the sidebar's labels in several frames spread over the
+    game, a list of items per frame, and how far the notes reach towards the
+    middle ({side: x}, without a side where that was not measured).
+
+    No single stretch would do: the sidebar can be away for minutes, and a
+    label may be covered for a while or change (a 机械狼 is relabelled once it
+    has learned a role)."""
+    cap = cv2.VideoCapture(video_path)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    duration = cap.get(cv2.CAP_PROP_FRAME_COUNT) / fps
+    size = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+    def frame_at(t):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(t * fps)))
+        ok, frame = cap.read()
+        return frame if ok else None
+
+    try:
+        looks, recent, reach = [], deque(maxlen=NOTE_PAIRS), {}
+        for t in np.linspace(0.16, 0.94, LOOK_FRAMES) * duration:
+            frame = frame_at(t)
+            if frame is None:
+                continue
+            i, notes = len(looks), _note_columns(frame)
+            for j, before in recent:
+                reach[j, i] = [_note_reach(a, b, size) for a, b in zip(before, notes)]
+            recent.append((i, notes))
+            looks.append((t, role_strip(frame), _role_columns(frame)))
+        if not looks:
+            return [], {}
+        times, strips = np.array([look[0] for look in looks]), np.array([look[1] for look in looks])
+        on = sidebar_presence(times, strips, duration, least=8)
+        if on is not None:
+            shown = [looks[i][2] for i in np.flatnonzero(on)]
+            shown = [shown[i] for i in _spread(len(shown))]
+            print(f"  Sidebar up in {len(shown)} of {len(looks)} frames")
+            read = []
+            for k in range(TILES[1]):
+                tile = shown[k * TILE_FRAMES:(k + 1) * TILE_FRAMES]
+                if not tile or k >= TILES[0] and (_rows_read(read) == 12 or _unknown_frames(read) >= 2):
+                    break
+                read += read_role_columns(ocr, tile, size)
+            if _rows_read(read) >= MIN_ROWS:
+                far = np.max([px for (j, i), px in reach.items() if on[j] and on[i]] + [[0, 0]], axis=0)
+                return read, {side: a + np.sign(b - a) * px / size[0]
+                              for (side, a, b, _), px in zip(NOTE_COLUMNS, far) if px}
+        # Another layout, or a sidebar that is hardly ever up
+        print("  No role labels where they used to be; reading the edges of whole frames")
+        read = []
+        for i in _spread(len(looks))[:EDGE_FRAMES]:
+            items = read_edges(ocr, frame_at(looks[i][0]))
+            if _roles_from_items(items) or _unknown_frames([items]):
+                read.append(items)
+                if len(read) >= TILES[0] * TILE_FRAMES:
+                    break
+        return read, {}
+    finally:
+        cap.release()
+
+
 def _analyze(ocr, video_path):
-    """Core analysis logic shared by public entry points.
+    """Core analysis logic shared by the public entry points.
 
-    Returns (masks, role_map, unique_texts, hidden_roles).
-
-    Scans 1100s-1400s first. If both sides aren't found, extends the scan
-    to 1400s-2000s with a coarser interval to find late-appearing names.
-    """
-    # No labels read: the standard layout (role column ~0.10-0.13 / 0.87-0.90
-    # of the width) plus the note column
-    DEFAULT_MASKS = [
-        {"x": 0.05, "y": 0, "w": 0.25, "h": 1.0},
-        {"x": 0.70, "y": 0, "w": 0.25, "h": 1.0},
-    ]
-
-    # Hidden-roles broadcast? Decide from probes spread over the whole video,
-    # not from one window: the sidebar can be absent for minutes and the
-    # non-revealed seats can briefly show a placeholder before 未知.
-    probes = probe_sidebar(ocr, video_path)
-    print("  Sidebar probes: " + ", ".join(
-        f"{p['t']}s {p['roles']} roles/{p['unknown']} unknown" for p in probes))
-    unknown_probes = sum(1 for p in probes if p["unknown"] >= 2)
-    if unknown_probes >= 2:
-        print(f"  Hidden-roles broadcast detected ({UNKNOWN_LABEL} in {unknown_probes} probes); "
+    Returns (masks, role_map, unique_texts, hidden_roles)."""
+    print("Reading the sidebar...")
+    read, notes = read_labels(ocr, video_path)
+    unknown = _unknown_frames(read)
+    print("  Role labels per frame: " + ", ".join(str(len(_roles_from_items(items))) for items in read))
+    if unknown >= 2:
+        print(f"  Hidden-roles broadcast ({UNKNOWN_LABEL} in {unknown} of {len(read)} frames); "
               "masks and role map are not applicable")
         return DEFAULT_MASKS, {}, set(), True
 
-    # Role-scan window: start a minute before the first probe that shows
-    # role labels (games don't all reach the sidebar by the same time)
-    first = next((p["t"] for p in probes if p["roles"] >= 4), None)
-    scan_start = max(0, first - 60) if first is not None else 1100
-    scan_end = scan_start + 300
-    print(f"Sampling frames ({scan_start}s-{scan_end}s at 10s intervals)...")
-    all_regions, all_items, num_sampled, unknown_frames = _scan_range(
-        ocr, video_path, scan_start, scan_end, interval=10)
-    print(f"Processed {num_sampled} frames")
-
-    sides_found = set(r["side"] for r in all_regions)
-    missing_sides = {"left", "right"} - sides_found
-    ext_start, ext_end = scan_end, scan_end + 600
-
-    if missing_sides and all_regions:
-        print(f"  Missing {', '.join(missing_sides)} side. "
-              f"Extending scan ({ext_start}s-{ext_end}s at 30s intervals)...")
-        er, ei, es, eu = _scan_range(
-            ocr, video_path, ext_start, ext_end, interval=30, min_named_frames=4)
-        num_sampled += es
-        unknown_frames += eu
-        all_regions.extend(r for r in er if r["side"] in missing_sides)
-        all_items.extend(it for it in ei if it["side"] in missing_sides)
-        print(f"  Extended scan: {es} more frames")
-
-    if not all_regions:
-        print("  No names in primary range. Trying extended scan "
-              f"({ext_start}s-{ext_end}s at 30s intervals)...")
-        all_regions, all_items, es, eu = _scan_range(
-            ocr, video_path, ext_start, ext_end, interval=30, min_named_frames=4)
-        num_sampled += es
-        unknown_frames += eu
-        print(f"  Extended scan: {es} frames")
-
-    # Secondary check from the scans themselves
-    if unknown_frames >= 2:
-        print(f"  Hidden-roles broadcast detected ({UNKNOWN_LABEL} in {unknown_frames} scanned frames)")
-        return DEFAULT_MASKS, {}, set(), True
-
-    if not all_regions:
+    items = [it for frame_items in read for it in frame_items]
+    regions = _roles_from_items(items)
+    if not regions:
         print("No role names detected. Using default mask positions and the standard seat layout.")
         return DEFAULT_MASKS, build_role_map([], []), set(), False
 
     # Recover rows whose role label the OCR misread (械狼, 狼人学, 自神)
-    before = len(all_regions)
-    all_regions = _recover_misread_roles(all_regions, all_items)
-    if len(all_regions) > before:
-        print(f"  Recovered {len(all_regions) - before} misread role label(s)")
+    before = len(regions)
+    regions = _recover_misread_roles(regions, items)
+    if len(regions) > before:
+        print(f"  {len(regions) - before} label(s) mapped to a role")
 
-    unique_texts = set(r["text"] for r in all_regions)
+    unique_texts = set(r["text"] for r in regions)
     print(f"Detected texts: {', '.join(sorted(unique_texts))}")
 
-    masks = build_masks(all_regions)
-    role_map = build_role_map(all_items, all_regions)
+    print("  Notes reach to " + (", ".join(f"x={x:.3f} ({side})" for side, x in notes.items()) or "an unknown width"))
+    masks = build_masks(regions, notes)
+    role_map = build_role_map(items, regions)
     print(f"Merged into {len(masks)} mask region(s)")
     for m in masks:
         print(f"  x={m['x']:.3f} y={m['y']:.3f} w={m['w']:.3f} h={m['h']:.3f}")
     for sd, players in role_map.items():
         print(f"  role_map[{sd}]: " + ", ".join(
-            f"{p['number']}={p['role']}" for p in players))
+            f"{p['number']}={p['role']}{'*' if p['faction'] == 'wolf' else ''}" for p in players))
     return masks, role_map, unique_texts, False
 
 
 def sidebar_visible(ocr, frame):
     """True if the player sidebar (role / 未知 labels) is on screen.
 
-    The sidebar is shown throughout the day and never during a night (nights
-    cut between the red-lit table, the night graphic and masked close-ups),
-    so a sidebar sighting is the day evidence used to decide whether two red
-    bursts belong to the same night. Only the narrow role-column strips are
-    OCR'd, so this is cheap.
+    It is shown throughout the day and never during a night. The night search
+    recognises it by its pixels (broadcast.sidebar_presence) and asks here
+    only to confirm that these are a sidebar's, or when that failed.
     """
     h, w = frame.shape[:2]
     strips = [frame[:, int(0.06 * w):int(0.18 * w)], frame[:, int(0.82 * w):int(0.94 * w)]]
@@ -738,23 +783,24 @@ def sidebar_visible(ocr, frame):
     return n >= 3
 
 
-def day_evidence_in(ocr, cap, fps, t0, t1, step=10.0):
-    """Any sidebar sighting in (t0, t1)? Samples every `step` seconds."""
-    t = t0 + step / 2
-    while t < t1:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(t * fps)))
-        ok, frame = cap.read()
-        if ok and sidebar_visible(ocr, frame):
-            return True
-        t += step
-    return False
+BOARD_ROLES = 8   # role labels in the middle of the picture that make it a role board (it shows twelve)
 
 
-# Phase banners the S23 broadcast overlays at the top center for ~6s: a
-# vertical "天黑请闭眼" at every night start (visible from ~8s before the
-# light turns red) and a horizontal "天亮请睁眼" at every dawn (2-16s after
-# the light goes off). Older seasons show neither; night detection then
-# falls back to the sidebar check alone.
+def role_board_visible(ocr, frame):
+    """Does the frame show the full-screen role board: twelve players in a 4x3
+    grid, each with a vertical role label? The sidebar's labels are at the
+    edges, outside the part read here."""
+    h, w = frame.shape[:2]
+    crop = frame[int(0.05 * h):int(0.95 * h), int(0.15 * w):int(0.85 * w)]
+    result = ocr.predict(crop)[0]
+    return sum(1 for text, score in zip(result.get("rec_texts", []), result.get("rec_scores", []))
+               if score >= 0.5 and _snap_role(text.strip()) is not None) >= BOARD_ROLES
+
+
+# What the studio screen above the table says, since S23E26: a vertical
+# "天黑请闭眼" at every nightfall (from up to ~8 s before the light turns red)
+# and a horizontal "天亮请睁眼" at every dawn (2-16 s after it goes off), for a few
+# seconds each. Older seasons show neither.
 NIGHT_BANNER = "天黑请闭眼"
 DAWN_BANNER = "天亮请睁眼"
 
@@ -781,19 +827,6 @@ def banner_in_frame(ocr, frame):
         if _banner_match(text, DAWN_BANNER):
             return "dawn"
     return None
-
-
-def banner_seen(ocr, cap, fps, t0, t1, kind, step=3.0):
-    """True if the given banner ("night" / "dawn") shows in any frame sampled
-    every `step` seconds in [t0, t1]."""
-    t = max(0.0, t0)
-    while t <= t1:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(t * fps)))
-        ok, frame = cap.read()
-        if ok and banner_in_frame(ocr, frame) == kind:
-            return True
-        t += step
-    return False
 
 
 def _ensure_models():
@@ -888,8 +921,9 @@ def _init_ocr():
     if det_dir and rec_dir and WINDOWS and not _MODELS_DIR.isascii():
         # Paddle's C++ on Windows can't open a path with non-ASCII characters
         # (a Chinese user or folder name); a relative one is plain ASCII. The
-        # models are read here, once; nothing else depends on the directory
-        # at this point (the corner scan's threads have finished)
+        # models are read here, once; nothing else depends on the directory at
+        # this point (the scan's threads have finished, and the ffmpeg that
+        # may still be decoding the sound got an absolute path)
         cwd = os.getcwd()
         os.chdir(_MODELS_DIR)
         try:
@@ -902,6 +936,12 @@ def _init_ocr():
                          text_recognition_model_dir=rec_dir, **kw)
     return PaddleOCR(text_detection_model_name=OCR_DET_MODEL,
                      text_recognition_model_name=OCR_REC_MODEL, **kw)
+
+
+def analyze_name_regions_with_ocr(ocr, video_path):
+    """Masks and the texts read, with a pre-initialized OCR (benchmark_ocr.py)."""
+    masks, _role_map, texts, _hidden_roles = _analyze(ocr, video_path)
+    return masks, texts
 
 
 def analyze_name_regions(video_path):

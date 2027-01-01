@@ -1,8 +1,10 @@
 """Regression walk of the core player on the demo games: library grouping,
 masks and mask modes, per-seat frames, the role panel (pack wolves, seat and
 role modes), the card viewing (看牌) marker and jump, night overlay and
-auto-mute, night jumps, mute, edit persistence, fullscreen mask fit, the play
-button and progress bar across a game switch and the hidden-roles behaviour."""
+auto-mute, night jumps, mute, edit persistence, fullscreen mask fit, covers
+that are up from a jump's first picture on, the cover of an early role board,
+the play button and progress bar across a game switch and the hidden-roles
+behaviour."""
 import json
 
 from harness import (G1, G2, G3, DEMO_IDS, active_id, api, ctl, current_time, open_app, open_panel, park_mouse,
@@ -203,6 +205,42 @@ def run(base, run_dir, C, browser):
     C.check("in fullscreen the masks sit on the letterboxed video", fit["fs"] and all(abs(a - b) < 1 for a, b in zip(fit["m"], fit["v"])), str(fit))
     pg.evaluate("document.exitFullscreen()")
     pg.wait_for_timeout(1200)
+
+    # A jump's first picture is painted before the next timeupdate, so what
+    # has to be covered there must be covered when the seek starts
+    jump = ("(t) => new Promise((done) => { const v = document.getElementById('video'); v.addEventListener('seeking', () => {"
+            " const s = (el) => getComputedStyle(el); done({night: s(document.getElementById('night-overlay')).opacity,"
+            " board: s(document.getElementById('board-overlay')).display,"
+            " masks: [...document.querySelectorAll('.name-mask')].map(m => s(m).opacity)}); }, {once: true}); v.currentTime = t; })")
+    at = pg.evaluate(jump, NIGHT_T)
+    C.check("a jump into a night is covered from its first picture on", at["night"] == "1", str(at))
+    pg.evaluate(jump, CARD_T)
+    pg.wait_for_timeout(1500)
+    at = pg.evaluate(jump, DAY_T)
+    C.check("a jump from 看牌 into a day has the masks up from its first picture on", at["masks"] == ["1", "1"], str(at))
+
+    # A role board shown in the middle of the game (metadata board_phases)
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    C.check("the analysis found no role board in the demo game", meta["board_phases"] == [], str(meta["board_phases"]))
+    meta["board_phases"] = [{"start": DAY_T - 10, "end": DAY_T - 4}]
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    open_app(pg, base)
+    at = pg.evaluate(jump, DAY_T - 7)
+    pg.wait_for_timeout(1200)
+    cover = pg.evaluate("(() => { const b = (id) => { const r = document.getElementById(id).getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; };"
+                        " return [b('board-overlay'), b('video')]; })()")
+    C.check("an early role board is covered, over the whole picture and from the first one on",
+            at["board"] == "flex" and all(abs(a - b) < 1.5 for a, b in zip(*cover)), f"{at} {cover}")
+    ctl(pg, "#toggle-masks")
+    pg.wait_for_timeout(300)
+    off = pg.evaluate("document.getElementById('board-overlay').classList.contains('hidden')")
+    ctl(pg, "#toggle-masks")
+    pg.wait_for_timeout(300)
+    on = not pg.evaluate("document.getElementById('board-overlay').classList.contains('hidden')")
+    pg.evaluate(jump, DAY_T)
+    pg.wait_for_timeout(1200)
+    C.check("...not with masks off, nor after the board has gone",
+            off and on and pg.evaluate("document.getElementById('board-overlay').classList.contains('hidden')"), f"{off} {on}")
 
     play_state = ("(() => { const v = document.getElementById('video'), w = (id) => document.getElementById(id).getBoundingClientRect().width;"
                   " return {paused: v.paused, icon: document.getElementById('play-btn').innerHTML, t: v.currentTime,"

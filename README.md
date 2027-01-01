@@ -14,19 +14,19 @@ Tournament broadcasts show each player's role in a sidebar the whole time, and t
 
 ### Nights go dark on their own
 
-The analysis samples the video every two seconds and reads the red ambient light the studio uses at night. The nights it finds become a black overlay with muted audio, red markers on the progress bar, and a **PHASES** panel on the left edge that jumps to the start or end of the card viewing or of any night. `N` and `Shift+N` skip between nights.
+The analysis samples the video every two seconds and puts four things together: the red light the studio uses at night, the player sidebar that only shows by day, the 天黑请闭眼 / 天亮请睁眼 pictures on the studio screen, and the sound, since the commentators talk through the night while the players' microphones are closed. So a night stays one night while the cameras are elsewhere for minutes, and one the studio left unlit is found too. The nights become a black overlay with muted audio, red markers on the progress bar, and a **PHASES** panel on the left edge that jumps to the start or end of the card viewing or of any night. `N` and `Shift+N` skip between nights.
 
 ![Night overlay with the PHASES panel open: the 看牌 row in teal, then the nights; teal and red markers on the progress bar](docs/screenshots/night.png)
 
 ### The card viewing (看牌) is marked
 
-Before the first night the broadcast tours the twelve seats while each player looks at their role card. Nothing on screen labels it, so the analysis recognises the tour by its camera work: forty-odd seconds of seat close-ups joined by fast pans, between the still commentators' shot and the table at nightfall. It works for open and hidden-roles broadcasts alike, and finds both deals when a game is restarted. Newer broadcasts show the card viewing as a split screen instead, four table cameras at once for about twenty seconds, and the analysis recognises that layout too. The card viewing shows as a teal segment on the progress bar and as the first row of the PHASES panel, so you can skip the pre-game and start right where the cards are dealt.
+Before the first night the broadcast tours the twelve seats while each player looks at their role card. Nothing on screen labels it, so the analysis recognises the tour by its camera work: forty-odd seconds of seat close-ups joined by fast pans, between the still commentators' shot and the table at nightfall. It works for open and hidden-roles broadcasts alike, and finds both deals when a game is restarted. Newer broadcasts show the card viewing as a split screen instead, four table cameras at once for twenty seconds to a minute and a half, and the analysis recognises that layout too. The card viewing shows as a teal segment on the progress bar and as the first row of the PHASES panel, so you can skip the pre-game and start right where the cards are dealt.
 
-The card viewing also anchors the first night, which begins the moment it ends. The first night's overlay starts exactly there, and a first night the red light did not reveal is still found: a studio that never switched the red light on gets a night that lasts until the player sidebar returns.
+The card viewing also anchors the first night, which begins the moment it ends. The first night's overlay starts exactly there, and a first night the red light did not reveal is still found: a studio that never switched the red light on gets a night that lasts until its screen announces the dawn, or until the player sidebar returns.
 
 ### Roles are covered, seat by seat
 
-OCR locates the vertical role labels in the sidebar. Each side gets an opaque mask that covers the role column and the director's running notes next to it, drawn with one thin gold **wire frame per seat** so you can still see the table layout. The masks appear once the card viewing or the first night ends (nothing to hide before that) and stay off during nights.
+OCR reads the vertical role labels in the sidebar. Each side gets an opaque mask that covers the role column and the director's running notes next to it, as wide as the longest note of the game, drawn with one thin gold **wire frame per seat** so you can still see the table layout. The masks appear once the card viewing or the first night ends (nothing to hide before that) and stay off during nights. Should the broadcast put the full role board up in the middle of a game, which has happened by mistake, the whole picture is covered for that moment.
 
 Two coverages are available from the controls bar:
 
@@ -42,7 +42,7 @@ Hover the **ROLES** tab on the right edge, or tap it on a touch screen. Everythi
 
 - **By role** lists the roles in play with no seats shown. Clones are numbered (平民 1 … 4) in a random order fixed per game, so picking "平民 2" tells you nothing until you reveal it. Once revealed, the row says which seat that was.
 - **By seat** lists seats 1 to 12. Click one to open its mask.
-- **Wolves reveal what they know.** Picking a pack wolf (狼人, 狼王, 狼术师, 诡术师 …) opens every pack wolf's row at once, the way they meet on the first night. Lone wolves that never meet the pack (机械狼, 假面, 盗宝大师, 九尾) reveal only themselves, and the pack never shows them. Wolf-side comes from the ribbon colour the broadcast paints behind each label; the kind comes from the role.
+- **Wolves reveal what they know.** Picking a pack wolf (狼人, 狼王, 狼术师, 诡术师 …) opens every pack wolf's row at once, the way they meet on the first night. Lone wolves that never meet the pack (机械狼, 假面, 盗宝大师, 九尾) reveal only themselves, and the pack never shows them. Side and kind come from the role's name. A 混血儿 joins the side of the player it chose, so there the ribbon behind the label decides, compared with those of the roles whose side is known.
 - `Blind` and `All` reset either way. Your choices persist per game in the browser.
 
 ![By role mode with the wolf team revealed: three rows open on the masks](docs/screenshots/reveal-role.png)
@@ -106,11 +106,19 @@ The server listens on the whole local network, so a phone or tablet on the same 
 
 ## How it works
 
-**Card viewing** (`processing/analyze_cards.py`). The same 2 s scan also measures how much a small thumbnail changes over a quarter second. Stretches where the camera keeps moving are re-scanned at 0.5 s, split into shots, and grown to the long still shot on each side; a stretch counts as the seat tour when it lasts 25-80 s and enough of it is pans or cuts (a slower tour qualifies when the red night light follows within 30 s). A short table shot at nightfall is trimmed off, and a later tour counts only as a re-deal, before the first day. When there is no tour, it looks for the split screen newer broadcasts use: a 2x2 grid whose seams lie exactly on the frame's centre lines, found from the scan's thumbnails and confirmed on full frames, with its two cuts refined to 0.25 s. Night shows use such grids too (the wolves), so a grid counts only before any night light and when the night follows it: its red light, or, in a hidden-roles broadcast that shows no red light, the commentators covering the night until the player sidebar returns with the first day. Checked against all 31 tours in 28 hand-verified games from three seasons, open and hidden roles, plus 6 split-screen games, one with hidden roles: every card viewing found, no false ones.
+**Scan** (`processing/analyze_night.py`). Three threads take a frame every 2 s and keep four things of it: how red its bottom corners are, how much a small thumbnail changes over the next quarter second, a 32x18 thumbnail, and the two role columns of the sidebar. The decoder leaves out the frames no other frame depends on, every second one in YouTube's H.264, which saves 40% of the work. Everything after that uses these samples, and opens the video again only for exact times and for OCR.
 
-**Night detection** (`processing/analyze_night.py`). Three threads scan the bottom corners of a frame every 2 s and compute the red-to-green ratio; red studio light reads 2.5 and above, daylight about 1.1. Red clusters are merged into nights by three rules: both gap boundaries are camera cuts; the gap stays red-tinted and the camera left the table at one end (close-ups during a night; when the light goes off and on again over the table it is a short day, even one lit purple); or, for newer broadcasts that cut away for minutes at a time, no day evidence lies in the gap. Day evidence is the player sidebar being on screen, or the broadcast's own 天黑请闭眼 / 天亮请睁眼 banners, found by OCR only inside candidate gaps. Boundaries are then refined at 0.25 s. No night starts before the card viewing ends (pre-game lighting and the red tablecloth in the tour's close-ups used to start some first nights early): the first night starts exactly where the card viewing ends, and one the red light missed is filled in from there to the first sighting of the sidebar. The detector is validated against 19 hand-verified games (0 false positives, 0 misses) plus the first nights of 9 more.
+**What repeats** (`processing/broadcast.py`). The player sidebar, the studio screen's pictures and the final role board look the same, pixel for pixel, whenever a broadcast shows them. Each is learned from the video itself, confirmed by one OCR reading, and then recognised in every sample without OCR. A new season's colours and layout need no change, since none are stored.
 
-**Role map** (`processing/analyze_names.py`). PaddleOCR (PP-OCRv6 medium) reads the left and right 30% of a few frames and keeps the vertical boxes in the role column: known role names, misreads snapped to the nearest name, annotated labels such as 机械通灵 mapped to 机械狼, and labels the list does not know yet kept as read when every frame agrees on them. Rows are clustered, seat numbers come from the number badges and the fixed row pitch, and every seat gets a reveal band from a 6-row layout fitted to the rows that were read, so seat reveal works even where a label was not recognised. The ribbon colour behind each label gives the faction. Only seat numbers identify players; names are never extracted.
+**Card viewing** (`processing/analyze_cards.py`). The split screen of newer broadcasts is looked for first: a 2x2 grid whose seams lie on the frame's centre lines, found on the thumbnails and confirmed on full frames, with its two cuts refined to 0.25 s. Night shows use such grids too (the wolves), so a grid counts only before any night light and when the night follows it: its red light, or, in a hidden-roles broadcast that shows no red light, the commentators covering the night until the sidebar returns with the first day. Without a grid it looks for the seat tour: stretches where the camera keeps moving are re-scanned at 0.5 s, split into shots, and grown to the long still shot on each side; a stretch counts when it lasts 25-80 s and enough of it is pans or cuts. A later card viewing counts only as a re-deal, before the first day.
+
+**Night detection** (`processing/analyze_night.py`). In the studio's night light the red of the bottom corners outweighs green and blue by 2.4 to 4 times, by day, purple light included, by 0.8 to 1.6. That gives bursts of red, since other cameras show half of a night. Two bursts belong to one night unless there is a day between them: the sidebar, the dawn or nightfall picture on the studio screen, or the light itself going off or coming on while the camera stayed on the table. A nightfall picture that no red light follows starts a night too, up to the dawn picture. Boundaries are refined to 0.25 s, and the first night starts exactly where the card viewing ends.
+
+**Sound** (`processing/sound.py`). By day the players talk, at night only the commentators do, over music. A small linear classifier learns the difference from the nights and days found so far, in the same game, and then listens for a night that neither the light nor the pictures gave away. It only ever adds a night, never removes one, and only where the picture agrees: no sidebar, no card viewing, no role board, and nothing the broadcast shows in its breaks. Without ffmpeg or a sound track this step is left out.
+
+**Role map** (`processing/analyze_names.py`). PaddleOCR (PP-OCRv6 medium) reads the role columns of four frames at a time, put side by side in one picture, in less than a third of the time the frames' whole edges would take. Known role names count, misreads are snapped to the nearest name, annotated labels such as 机械通灵 map to 机械狼, and a label the list does not know yet is kept as read when every frame agrees on it. The seat follows from the row's height, and every seat gets a reveal band from a 6-row layout, so seat reveal works even where a label was not recognised. How far the director's notes reach is measured too: they are what stays in place while the picture behind them changes. Only seat numbers identify players; names are never extracted.
+
+**Checked by hand.** The card viewings, nights and roles of 74 broadcasts from four seasons were marked by eye on their frames (`processing/benchmarks/ground_truth.py`); of six hidden-roles ones only the first night. The analysis finds all of them and none that isn't there; `processing/benchmarks/benchmark.py` repeats the check on the games you have.
 
 **Jobs** (`web/vite.config.js`). The dev server's middleware runs one job per game in a FIFO queue with separate download and analysis slots, and reports every job's phase, elapsed time and queue position. Downloads use yt-dlp; analysis runs night and role detection in parallel processes.
 
@@ -118,14 +126,14 @@ The server listens on the whole local network, so a phone or tablet on the same 
 
 **Platform.** macOS 11 or later on Apple Silicon, 64-bit Windows on an x86 CPU with AVX, or 64-bit Linux on an x86 CPU with AVX. These are the systems PaddlePaddle, the OCR engine, has packages for. Intel Macs, ARM boards such as the Raspberry Pi, and x86 chips without AVX (some Celeron, Pentium and Atom models) can't run the analysis. Development is on macOS, Windows is tested natively on Windows 11 (no WSL needed), and Linux should work but hasn't been tested.
 
-**Software.** Python 3.11 to 3.13 (PaddlePaddle has no packages for 3.14), Node.js 20+ with corepack, ffmpeg (for yt-dlp merges and the demo renderer), and a JavaScript runtime for yt-dlp's challenge solver (`brew install deno`, or `winget install DenoLand.Deno` on Windows). Windows also needs the Visual C++ Redistributable, which PaddlePaddle's OCR acceleration library loads at startup.
+**Software.** Python 3.11 to 3.13 (PaddlePaddle has no packages for 3.14), Node.js 20+ with corepack, ffmpeg (for yt-dlp merges, the analysis of the sound and the demo renderer), and a JavaScript runtime for yt-dlp's challenge solver (`brew install deno`, or `winget install DenoLand.Deno` on Windows). Windows also needs the Visual C++ Redistributable, which PaddlePaddle's OCR acceleration library loads at startup.
 
 **Hardware.**
 
 | | Minimum | Recommended |
 |---|---|---|
 | CPU | Any of the above; fewer or slower cores just take longer | 8 cores or more: one analysis keeps 5 to 8 busy |
-| Memory | 8 GB, with one analysis at a time (`WEREWOLF_MAX_ANALYSES=1`) | 16 GB: an analysis peaks at 3 to 3.6 GB, two at once near 6 GB |
+| Memory | 8 GB, with one analysis at a time (`WEREWOLF_MAX_ANALYSES=1`) | 16 GB: an analysis peaks at 2.8 to 3.4 GB, two at once near 5.5 GB |
 | Disk | 1.5 GB for the Python environment, OCR models and web packages | Plus about 1.7 GB per hour of video: YouTube's 1080p60 H.264, 1.2 to 2.1 GB per hour |
 | GPU | Not needed | |
 
@@ -142,18 +150,19 @@ Measured on a Mac mini with an Apple M4 (4 performance and 6 efficiency cores, 1
 
 | Game length | Video file | Analysis |
 |---|---|---|
-| 45 min | 1.3 GB | 2.6 min |
-| 59 min | 1.6 GB | 1.7 min |
-| 1 h 02 min | 1.8 GB | 2.9 min |
-| 1 h 37 min | 3.4 GB | 3.7 min |
-| 2 h 28 min | 4.5 GB | 4.1 min |
+| 39 min | 1.0 GB | 0.7 min |
+| 59 min | 1.6 GB | 0.9 min |
+| 1 h 02 min | 1.8 GB | 1.1 min |
+| 1 h 37 min | 3.4 GB | 1.7 min |
+| 1 h 55 min | 3.8 GB | 1.9 min |
+| 2 h 28 min | 4.5 GB | 2.3 min |
 
-- **Where the time goes.** Decoding takes about 1.2 minutes per hour of video: the scan reads every frame of the 1080p60 H.264 stream to sample one every 2 s (the AV1 downloads used before took about 2). OCR checks around the night candidates add as much as 1.7 minutes more (the 59-minute game is a hidden-roles broadcast, with few to check). Meanwhile a separate process reads the role labels, which takes 1.7 to 3.6 minutes.
-- **Two at once**, the server's default: the 1 h 02 and 1 h 37 games finished side by side in 5.1 and 5.3 minutes, only 1.3 minutes sooner than back to back, because one analysis already keeps most of the M4 busy. Together they peaked at 6.0 GB.
-- **A slower CPU.** The analysis is CPU-bound, so its time scales with CPU speed. Restricted to its six efficiency cores (`taskpolicy -c background`), the same Mac took twice as long: 7.5 minutes instead of 3.7 for the 1 h 02 game, measured on the earlier AV1 download.
+- **Where the time goes.** Decoding takes 0.7 to 0.9 minutes per hour of video. The scan samples a frame every 2 s and lets the decoder skip the frames no other frame needs, which saves 40% of the work. Meanwhile a separate process reads the role labels in about half a minute. What is left, OCR checks on a few dozen pictures, a closer look at the card viewing and a few seconds of listening to the commentators, adds 0.1 to 0.4 minutes.
+- **Two at once**, the server's default: the 1 h 02 and 1 h 37 games finished side by side in 2.2 and 2.3 minutes, half a minute sooner than back to back, because one analysis already keeps most of the M4 busy. Together they peaked at 5.4 GB.
+- **A slower CPU.** The analysis is CPU-bound, so its time scales with CPU speed. Restricted to its six efficiency cores (`taskpolicy -c background`), the same Mac took 3.5 minutes instead of 1.1 for the 1 h 02 game.
 - **Downloads** depend on your connection and on YouTube. Here the H.264 downloads of 28 games ran at 4 to 37 MB/s, so a one-hour game (about 1.7 GB) took 1 to 7 minutes; at 50 Mbit/s it would take about 4.5. Now and then YouTube throttles a download to about 2 MB/s (some 12 minutes for that game); stopping it and downloading again gets a fresh connection.
 
-On Windows 11, measured on a PC with an AMD Ryzen 7 7800X3D (8 cores, 16 threads, 32 GB), one game at a time:
+On Windows 11, measured on a PC with an AMD Ryzen 7 7800X3D (8 cores, 16 threads, 32 GB), one game at a time. These figures, and the comparison with the Mac below, are from the version of November 2026, which decoded every frame and read more of them; the present one should be faster there too but hasn't been timed on Windows yet.
 
 | Game length | Video file | Analysis | With an RTX 4080 SUPER |
 |---|---|---|---|
@@ -163,7 +172,7 @@ On Windows 11, measured on a PC with an AMD Ryzen 7 7800X3D (8 cores, 16 threads
 | 1 h 38 min | 2.6 GB | 2.6 min | 2.0 min |
 | 2 h 28 min | 4.5 GB | 3.6 min | |
 
-- **Where the time goes.** Decoding takes about the same as on the M4, 1.2 to 1.5 minutes per hour of video. OCR is where this machine gains: a frame takes 2 s (0.17 s on the GPU) against 7 to 8 s, because PaddlePaddle's Windows build has oneDNN and the Mac's doesn't. An analysis peaks at 2 to 3 GB. The 51-minute game is a hidden-roles broadcast, with few OCR checks.
+- **Where the time goes.** Decoding took 1.2 to 1.5 minutes per hour of video, about the same as on the M4 at the time. OCR is where this machine gains: a frame took 2 s (0.17 s on the GPU) against 7 to 8 s, because PaddlePaddle's Windows build has oneDNN and the Mac's doesn't. An analysis peaks at 2 to 3 GB. The 51-minute game is a hidden-roles broadcast, with few OCR checks.
 - **The same results.** Eight games from three seasons, open and hidden roles, were analysed on Windows and on the Mac from the same video files. Both found the same nights and card viewings to the hundredth of a second, and the same roles and factions, with masks within 0.1% of the frame's width and reveal bands within 0.01% of its height. The GPU gave the same results on the three games it was run on.
 - **Two at once** doesn't pay on this CPU: the 47-minute and 1 h 38 games took 4.7 and 4.8 minutes side by side against 4.5 back to back, peaking at 5.5 GB. Starting the server with `$env:WEREWOLF_MAX_ANALYSES = 1` runs them one after the other.
 
@@ -258,7 +267,7 @@ processing\venv\Scripts\python processing\analyze.py --video-id=VIDEO_ID
 | Variable | Default | Meaning |
 |---|---|---|
 | `WEREWOLF_MAX_DOWNLOADS` | 3 | Concurrent downloads |
-| `WEREWOLF_MAX_ANALYSES` | 2 | Concurrent analyses (each keeps 5 to 8 cores busy and peaks at 3 to 3.6 GB) |
+| `WEREWOLF_MAX_ANALYSES` | 2 | Concurrent analyses (each keeps 5 to 8 cores busy and peaks at 2.8 to 3.4 GB) |
 | `WEREWOLF_VIDEOS_DIR` | `videos/` | Where games are stored |
 | `WEREWOLF_DEMO` | unset | Serve the rendered demo games instead of YouTube |
 
@@ -320,14 +329,16 @@ processing\venv\Scripts\python tests\e2e\run.py
 werewolf-viewer/
 ├── processing/
 │   ├── analyze.py              # pipeline: night + role detection in parallel, writes metadata.json
-│   ├── analyze_night.py        # night phases (corner redness, cut/ratio/evidence merging, refinement)
-│   ├── analyze_cards.py        # card viewing (看牌): the seat tour (camera motion) or the split screen
-│   ├── analyze_names.py        # role map and masks (PaddleOCR), banner and sidebar checks
+│   ├── analyze_night.py        # the scan and the night phases (red light, sidebar, studio screen)
+│   ├── analyze_cards.py        # card viewing (看牌): the split screen or the seat tour
+│   ├── broadcast.py            # what repeats in a broadcast, recognised without OCR
+│   ├── sound.py                # day or night by ear: the players or the commentators
+│   ├── analyze_names.py        # role map and masks (PaddleOCR)
 │   ├── update_role_maps.py     # re-scan roles only, preserving manual edits
 │   ├── download.py             # yt-dlp download with client fallbacks
 │   ├── platform_compat.py      # what differs on Windows: venv layout, UTF-8 output, file locks
 │   ├── demo/                   # synthetic game renderer + demo download stand-in
-│   └── benchmarks/             # ground-truth validation, hardware timing
+│   └── benchmarks/             # ground truth and its check, hardware timing
 ├── web/
 │   ├── vite.config.js          # dev server: API, job queue, file serving
 │   └── src/                    # main.js (library, search, jobs), player.js (player, masks, reveal), style.css
@@ -359,15 +370,15 @@ Night detection constants live at the top of `processing/analyze_night.py`:
 
 | Constant | Default | Meaning |
 |---|---|---|
-| `RED_THRESH` | 2.5 | Corner R/G ratio that counts as red light |
-| `CUT_THRESH` | 40 | Frame difference that counts as a camera cut |
-| `MAX_MERGE_GAP` | 100 s | Longest gap bridged on red-tint evidence |
-| `MAX_CUT_MERGE_GAP` | 180 s | Longest gap bridged when both boundaries are cuts |
-| `MAX_EVIDENCE_GAP` | 240 s | Longest gap bridged on day-evidence grounds (120 s without banners) |
-| `MIN_PHASE_DURATION` | 35 s | Shorter red stretches are ignored |
+| `RED_THRESH` / `KEEP_THRESH` | 2.0 / 1.7 | Corner redness that starts a burst of night light / keeps it going |
+| `MIN_BURST` | 6 s | A shorter burst counts only if the light was seen to change |
+| `MIN_DAY` | 16 s | In a gap this long, a light seen to go off or come on separates two nights |
+| `MAX_GAP` / `MAX_GAP_SCREENS` | 180 s / 300 s | Longest gap within a night, without / with the studio screen's pictures |
+| `MIN_PHASE_DURATION` | 15 s | Shorter nights are dropped |
+| `HEARD_MIN` | 40 s | Shortest night that only the sound tells of |
 | `ENTRY_BUFFER` / `EXIT_BUFFER` | 2 s / 1 s | Overlay lead before red-on and lag after red-off |
 
-Card-viewing thresholds (`CARD_*`: tour length, pan and motion shares, re-deal window; `GRID_*` for the split screen) are at the top of `processing/analyze_cards.py`. Reveal band geometry is `BAND_PAD` and `BAND_GUARD` in `web/src/player.js`.
+Card-viewing thresholds (`CARD_*`: tour length, pan and motion shares, re-deal window; `GRID_*` for the split screen) are at the top of `processing/analyze_cards.py`. The mask's reach over the notes is `NOTE_EXTEND` and `MASK_LIMIT` in `processing/analyze_names.py`, where a new role goes into `ROLE_NAMES` and into `WOLF_ROLES` or `GOOD_ROLES`. Reveal band geometry is `BAND_PAD` and `BAND_GUARD` in `web/src/player.js`.
 
 ## License
 

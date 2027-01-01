@@ -184,8 +184,9 @@ def banner_dawn(img):
 
 def closeup_frame():
     """The wolves' discussion card: brightly lit like a real close-up (a hard
-    camera cut from the red table, frame difference well above CUT_THRESH)
-    with the studio's red light bleeding in (corner R/G ~1.6)."""
+    camera cut from the red table, another picture altogether) with the
+    studio's red light bleeding in, too weak to pass for the table's (corner
+    redness ~1.6): the night has to be joined across it."""
     img = Image.new("RGB", (W, H), (196, 124, 112))
     d = ImageDraw.Draw(img)
     d.rectangle([0, int(H * 0.62), W, H], fill=(206, 130, 118))

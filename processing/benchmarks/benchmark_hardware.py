@@ -27,6 +27,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "processing"))
+from benchmark import video_path  # noqa: E402
 from platform_compat import WINDOWS, venv_python  # noqa: E402
 
 PYTHON = venv_python(os.path.join(ROOT, "processing"))
@@ -85,7 +86,7 @@ class Run:
 
     def __init__(self, video_id, library, prefix, extra):
         self.video_id = video_id
-        self.src = os.path.join(ROOT, "videos", video_id, "video.mp4")
+        self.src = video_path(video_id)
         os.makedirs(os.path.join(library, video_id))
         (os.link if WINDOWS else os.symlink)(self.src, os.path.join(library, video_id, "video.mp4"))
         cmd = (shlex.split(prefix) + [PYTHON, os.path.join(ROOT, "processing", "analyze.py"),
@@ -133,12 +134,12 @@ class Run:
 
 def main():
     ap = argparse.ArgumentParser(description="Time full analyses on this machine")
-    ap.add_argument("video_ids", nargs="+", metavar="VIDEO_ID", help="downloaded games (videos/<id>/video.mp4)")
+    ap.add_argument("video_ids", nargs="+", metavar="VIDEO_ID", help="downloaded games (in videos/ or videos-dev/)")
     ap.add_argument("--together", action="store_true", help="analyse all the games at once")
     ap.add_argument("--prefix", default="", help='command prefix, e.g. "taskpolicy -c background"')
     ap.add_argument("--args", default="", help='extra analyze.py arguments, e.g. "--sequential --workers 1"')
     a = ap.parse_args()
-    missing = [v for v in a.video_ids if not os.path.exists(os.path.join(ROOT, "videos", v, "video.mp4"))]
+    missing = [v for v in a.video_ids if video_path(v) is None]
     if missing:
         sys.exit(f"Not downloaded: {', '.join(missing)}")
 
